@@ -1093,4 +1093,121 @@ describe('mediabar empty/self-URL filtering, HLS upgrade, and format badge hygie
       (globalThis as unknown as { chrome: unknown }).chrome = originalChrome;
     }
   });
+
+  it('does not re-render shadow DOM when setResources receives a new object with identical display fields', () => {
+    const originalDocument = globalThis.document;
+    const originalWindow = globalThis.window;
+    const originalRaf = globalThis.requestAnimationFrame;
+    const originalCaf = globalThis.cancelAnimationFrame;
+    const originalMutationObserver = globalThis.MutationObserver;
+    const originalChrome = (globalThis as unknown as { chrome?: unknown }).chrome;
+
+    let renderCount = 0;
+    const fakeShadowRoot = {
+      get innerHTML() {
+        return '';
+      },
+      set innerHTML(_v: string) {
+        renderCount += 1;
+      },
+      getElementById: () => ({
+        addEventListener: () => {},
+        getBoundingClientRect: () => ({ width: 80, height: 28 }),
+      }),
+      querySelector: () => null,
+    };
+    const fakeContainer = {
+      className: '',
+      style: {
+        position: '',
+        zIndex: '',
+        pointerEvents: '',
+        display: 'none',
+        left: '',
+        top: '',
+        right: '',
+        bottom: '',
+      },
+      attachShadow: () => fakeShadowRoot,
+      remove: () => {},
+    };
+    const video = {
+      tagName: 'VIDEO',
+      isConnected: true,
+      currentSrc: 'https://cdn.example.com/master.m3u8',
+      src: 'https://cdn.example.com/master.m3u8',
+      getAttribute: () => null,
+      querySelectorAll: () => [],
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      getBoundingClientRect: () => ({
+        left: 100,
+        top: 100,
+        right: 500,
+        bottom: 300,
+        width: 400,
+        height: 200,
+      }),
+    } as unknown as HTMLVideoElement;
+
+    globalThis.document = {
+      body: { appendChild: () => {} },
+      fullscreenElement: null,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      createElement: () => fakeContainer,
+      querySelectorAll: (sel: string) => (sel === 'video' ? [video] : []),
+    } as unknown as Document;
+    globalThis.window = {
+      innerWidth: 1280,
+      innerHeight: 720,
+      top: undefined,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    } as unknown as Window & typeof globalThis;
+    (globalThis.window as unknown as { top: unknown }).top = globalThis.window;
+    globalThis.requestAnimationFrame = () => 1;
+    globalThis.cancelAnimationFrame = () => {};
+    globalThis.MutationObserver = class {
+      observe() {}
+      disconnect() {}
+      takeRecords() {
+        return [];
+      }
+    } as unknown as typeof MutationObserver;
+    (globalThis as unknown as { chrome: unknown }).chrome = {
+      runtime: { id: 'test-ext', sendMessage: () => {} },
+    };
+
+    try {
+      const manager = new MediaBarManager();
+      manager.start();
+      const baseResource = {
+        id: 'hls-1',
+        url: 'https://cdn.example.com/master.m3u8',
+        tabId: 1,
+        filename: 'video.m3u8',
+        mimeType: 'application/vnd.apple.mpegurl',
+        isHls: true,
+        foundAt: 100,
+      };
+      manager.setResources([{ ...baseResource }]);
+      const afterFirstSet = renderCount;
+
+      // Cloned object with updated foundAt should NOT trigger renderBar
+      manager.setResources([{ ...baseResource, foundAt: 200 }]);
+      assert.equal(renderCount, afterFirstSet);
+
+      // Display-affecting field change SHOULD trigger renderBar
+      manager.setResources([{ ...baseResource, foundAt: 300, probeVariants: 3 }]);
+      assert.equal(renderCount, afterFirstSet + 1);
+    } finally {
+      globalThis.document = originalDocument;
+      globalThis.window = originalWindow;
+      globalThis.requestAnimationFrame = originalRaf;
+      globalThis.cancelAnimationFrame = originalCaf;
+      globalThis.MutationObserver = originalMutationObserver;
+      (globalThis as unknown as { chrome: unknown }).chrome = originalChrome;
+    }
+  });
 });

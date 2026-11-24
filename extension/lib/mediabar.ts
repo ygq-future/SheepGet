@@ -16,6 +16,22 @@ export const MEDIA_BAR_SCAN_INTERVAL_MS = 200;
  * 悬浮条本身就是插进 body 的节点，不排除掉的话「插入悬浮条」会再触发一次全页扫描，
  * 页面越活跃扫描越频繁。
  */
+function isSameMediaResource(a?: MediaResource, b?: MediaResource): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.id === b.id &&
+    a.url === b.url &&
+    a.isHls === b.isHls &&
+    a.filename === b.filename &&
+    a.mimeType === b.mimeType &&
+    a.totalBytes === b.totalBytes &&
+    a.probeDuration === b.probeDuration &&
+    a.probeTotalBytes === b.probeTotalBytes &&
+    a.probeVariants === b.probeVariants
+  );
+}
+
 export function isOwnMutation(
   record: Pick<MutationRecord, 'addedNodes' | 'removedNodes'>,
   hosts: WeakSet<Node>,
@@ -297,7 +313,7 @@ export class MediaBarManager {
       this.associateResource(tracked);
       // 只有在关联资源真正发生改变（例如此前未关联，现在新探测到了资源；或者切换了视频源）时才重新渲染。
       // 绝不能在资源未变时反复调用 renderBar 重建 DOM，否则会造成闪烁并销毁正在展示的清晰度下拉菜单。
-      if (tracked.resource !== prevResource) {
+      if (!isSameMediaResource(tracked.resource, prevResource)) {
         if (!tracked.shadowRoot?.querySelector?.('.variant-menu')) {
           this.renderBar(tracked);
         }
@@ -581,7 +597,7 @@ export class MediaBarManager {
       const onVideoEvent = () => {
         const prevResource = tracked.resource;
         this.associateResource(tracked);
-        if (tracked.resource !== prevResource) {
+        if (!isSameMediaResource(tracked.resource, prevResource)) {
           this.renderBar(tracked);
         }
         this.scheduleUpdate();
@@ -727,7 +743,7 @@ export class MediaBarManager {
     if (!tracked.resource) {
       const prev = tracked.resource;
       this.associateResource(tracked);
-      if (tracked.resource !== prev) {
+      if (!isSameMediaResource(tracked.resource, prev)) {
         this.renderBar(tracked);
       }
     }
