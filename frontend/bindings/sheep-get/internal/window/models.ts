@@ -31,6 +31,7 @@ export class DownloadRequest {
      * 有它时这一项不必再问一次清晰度：多清晰度的选择已经发生在进入本窗口之前。
      */
     "variantUri"?: string;
+    "audioUrl"?: string;
     "pageUrl"?: string;
 
     /** Creates a new DownloadRequest instance. */

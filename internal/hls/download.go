@@ -5,12 +5,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"sheep-get/internal/atomicfile"
@@ -28,8 +31,11 @@ const (
 
 	segmentRetryMaxDelay = 5 * time.Second
 	segmentRetryMaxShift = 5
-	flowControlCooldown  = 1 * time.Second
-	successesPerScaleUp  = 4
+	// segmentProgressInterval 是分片下载期间进度回调的节奏：200ms 足够让速度与格子平滑走动，
+	// 又不至于把整份任务快照按 60ms 的频率往界面推。
+	segmentProgressInterval = 200 * time.Millisecond
+	flowControlCooldown     = 1 * time.Second
+	successesPerScaleUp     = 4
 )
 
 // requestTimeout 是单次 HLS 请求（清单、密钥、分片、大小探测）愿意等一个响应的上限。
@@ -302,12 +308,22 @@ func (in *Inputs) Paths(dir string) (initPaths, segmentPaths []string) {
 	return initPaths, segmentPaths
 }
 
-// ProgressFunc 汇报分片下载进度。total 为 -1 表示总大小未知。
-//
-// completedIndices 是自上一次回调以来新完成的分片序号（续传时第一次回调会一次带出磁盘上已有的
-// 分片）。它只在本次回调内有效，调用方要留存就自己复制：这样每个分片完成都不必复制整张位图，
-// 分片数上千时进度汇报仍然是 O(1)。
-type ProgressFunc func(downloaded, total int64, completed, totalCount int, completedIndices []int)
+// Progress 是一次分片下载进度回调的内容。
+type Progress struct {
+	// Downloaded 是已落盘字节总量，包含进行中分片已经写入的部分；续传起点也计入。
+	Downloaded int64
+	// Completed / TotalCount 是已完成分片数与分片总数。
+	Completed, TotalCount int
+	// CompletedIndices 是自上一次回调以来新完成的分片序号（续传时第一次回调会一次带出磁盘上已有的
+	// 分片）。它只在本次回调内有效，调用方要留存就自己复制：这样每个分片完成都不必复制整张位图，
+	// 分片数上千时进度汇报仍然是 O(1)。
+	CompletedIndices []int
+	// SegmentRatios 是每个分片已完成的比例（0..1），只在本次回调内有效。
+	// 字节按流写入时持续更新，界面上正在下载的那几格因此能逐格填充，而不是整片落盘才跳一格。
+	SegmentRatios []float64
+}
+
+type ProgressFunc func(Progress)
 
 // FallbackTarget 描述主客户端失效时的一个有序备用传输通道（下一个自定义代理或最终直连）。
 type FallbackTarget struct {
@@ -614,6 +630,59 @@ func (p *segmentProgress) delta() []int { return p.sinceReport }
 
 func (p *segmentProgress) resetDelta() { p.sinceReport = p.sinceReport[:0] }
 
+// liveBytes 返回已落盘字节总量：已完成分片按整片大小计，进行中的分片按已写入的字节计。
+// 调用方必须持有下载进度的互斥锁（见 DownloadWithPrefix）。
+func (p *segmentProgress) liveBytes(meters []segmentMeter) int64 {
+	total := p.downloaded
+	for i := range meters {
+		if !p.done[i] {
+			total += meters[i].written.Load()
+		}
+	}
+	return total
+}
+
+// segmentMeter 是一个分片的字节计量器：已写入字节与响应头给出的分片大小。
+// 写入发生在分片工作协程（io.Copy 的每一块），读取发生在进度回调，因此用原子量。
+type segmentMeter struct {
+	written atomic.Int64
+	size    atomic.Int64
+}
+
+// recordSize 记下分片的期望大小：清单给了字节范围就用它，否则用响应头。
+func (m *segmentMeter) recordSize(seg Segment, resp *http.Response) {
+	if seg.RangeLength > 0 {
+		m.size.Store(seg.RangeLength)
+		return
+	}
+	if n, err := strconv.ParseInt(strings.TrimSpace(resp.Header.Get("Content-Length")), 10, 64); err == nil && n > 0 {
+		m.size.Store(n)
+	}
+}
+
+// ratio 返回这个分片已完成的比例。大小未知（服务端没有给出长度）时只能等整片落盘。
+func (m *segmentMeter) ratio() float64 {
+	size := m.size.Load()
+	if size <= 0 {
+		return 0
+	}
+	return math.Min(1, float64(m.written.Load())/float64(size))
+}
+
+// progressWriter 把落盘字节累加进分片计量器，让进行中的分片也能被统计。
+type progressWriter struct {
+	file  io.Writer
+	meter *segmentMeter
+}
+
+func (w progressWriter) Write(p []byte) (int, error) {
+	n, err := w.file.Write(p)
+	if n > 0 {
+		w.meter.written.Add(int64(n))
+	}
+	return n, err
+}
+
 // DownloadWithPrefix 支持带文件名前缀下载分片（如音视频分离时使用 "video" / "audio" 前缀区分落盘文件）。
 func (f *Fetcher) DownloadWithPrefix(ctx context.Context, pl *MediaPlaylist, dir string, prefix string, concurrency int, onProgress ProgressFunc) (*Inputs, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -631,19 +700,35 @@ func (f *Fetcher) DownloadWithPrefix(ctx context.Context, pl *MediaPlaylist, dir
 		return nil, err
 	}
 
-	total := pl.KnownSize()
-
-	// 已完成的分片（续传时已在磁盘上）直接计入进度起点。
+	// 已完成的分片（续传时已在磁盘上）直接计入进度起点。meters 记录每个分片正在写入的字节：
+	// 慢链路上分片可能几十秒才完成一片，只在完成时汇报会让速度与进度整段停住，最后几片一起
+	// 落盘时再突然跳一大格。
 	var mu sync.Mutex
 	progress := newSegmentProgress(len(pl.Segments))
+	meters := make([]segmentMeter, len(pl.Segments))
 	for i, name := range inputs.Segments {
 		if info, statErr := os.Stat(filepath.Join(dir, name)); statErr == nil {
 			progress.markComplete(i, info.Size())
 		}
 	}
+	// ratios 每次回调复用一份，调用方只能在回调内读取（与 CompletedIndices 同一约定）。
+	ratios := make([]float64, len(pl.Segments))
 	report := func() {
 		if onProgress != nil {
-			onProgress(progress.downloaded, total, progress.completed, len(pl.Segments), progress.delta())
+			for i := range meters {
+				if progress.done[i] {
+					ratios[i] = 1
+				} else {
+					ratios[i] = meters[i].ratio()
+				}
+			}
+			onProgress(Progress{
+				Downloaded:       progress.liveBytes(meters),
+				Completed:        progress.completed,
+				TotalCount:       len(pl.Segments),
+				CompletedIndices: progress.delta(),
+				SegmentRatios:    ratios,
+			})
 		}
 		progress.resetDelta()
 	}
@@ -670,6 +755,32 @@ func (f *Fetcher) DownloadWithPrefix(ctx context.Context, pl *MediaPlaylist, dir
 	}
 	if concurrency > len(pending) {
 		concurrency = len(pending)
+	}
+
+	// 周期性汇报字节级进度：并发抓分片时单片可能要几十秒，只在完成时汇报会让界面整段停住。
+	// ticker 与工作协程共用 mu，回调因此仍是串行的；函数返回前必须等它退出，避免回调在
+	// 传输结束之后继续改写任务。
+	if onProgress != nil {
+		stopReport := make(chan struct{})
+		var reportWG sync.WaitGroup
+		reportWG.Go(func() {
+			ticker := time.NewTicker(segmentProgressInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-stopReport:
+					return
+				case <-ticker.C:
+					mu.Lock()
+					report()
+					mu.Unlock()
+				}
+			}
+		})
+		defer func() {
+			close(stopReport)
+			reportWG.Wait()
+		}()
 	}
 
 	gate := newSegmentFlowGate(concurrency)
@@ -708,7 +819,7 @@ func (f *Fetcher) DownloadWithPrefix(ctx context.Context, pl *MediaPlaylist, dir
 				nextIdx++
 				mu.Unlock()
 
-				written, fetchErr := f.fetchSegmentWithFlow(ctx, item.seg, item.dest, gate)
+				written, fetchErr := f.fetchSegmentWithFlow(ctx, item.seg, item.dest, gate, &meters[item.index])
 				gate.release()
 
 				mu.Lock()
@@ -812,17 +923,21 @@ func segmentExt(rawURL string) string {
 
 // fetchSegment 抓取并解密一个分片，成功时文件已经原子改名到 dest；返回落盘字节数。
 func (f *Fetcher) fetchSegment(ctx context.Context, seg Segment, dest string) (int64, error) {
-	return f.fetchSegmentWithFlow(ctx, seg, dest, nil)
+	return f.fetchSegmentWithFlow(ctx, seg, dest, nil, nil)
 }
 
-func (f *Fetcher) fetchSegmentWithFlow(ctx context.Context, seg Segment, dest string, gate *segmentFlowGate) (int64, error) {
+func (f *Fetcher) fetchSegmentWithFlow(ctx context.Context, seg Segment, dest string, gate *segmentFlowGate, meter *segmentMeter) (int64, error) {
 	var lastErr error
 	staleRecovered := false
 	for attempt := 0; attempt < segmentFetchAttempts; attempt++ {
 		if ctx.Err() != nil {
 			return 0, ctx.Err()
 		}
-		written, gen, err := f.downloadOnce(ctx, seg, dest)
+		// 每次尝试都从头写 .part：上一轮的已写字节不能再算进进度。
+		if meter != nil {
+			meter.written.Store(0)
+		}
+		written, gen, err := f.downloadOnce(ctx, seg, dest, meter)
 		if err == nil {
 			if gate != nil {
 				gate.onSuccess()
@@ -870,9 +985,9 @@ func (f *Fetcher) fetchSegmentWithFlow(ctx context.Context, seg Segment, dest st
 	return 0, fmt.Errorf("分片 %s 下载失败: %w", seg.URI, lastErr)
 }
 
-func (f *Fetcher) downloadOnce(ctx context.Context, seg Segment, dest string) (int64, uint64, error) {
+func (f *Fetcher) downloadOnce(ctx context.Context, seg Segment, dest string, meter *segmentMeter) (int64, uint64, error) {
 	if seg.Key == nil {
-		return f.streamToDisk(ctx, seg, dest)
+		return f.streamToDisk(ctx, seg, dest, meter)
 	}
 	if !strings.EqualFold(seg.Key.Method, MethodAES128) {
 		return 0, 0, fmt.Errorf("不支持的加密方法 %s（首期只支持标准 AES-128）", seg.Key.Method)
@@ -901,11 +1016,17 @@ func (f *Fetcher) downloadOnce(ctx context.Context, seg Segment, dest string) (i
 	if err := atomicfile.Write(dest, plain, 0o644, false); err != nil {
 		return 0, gen, err
 	}
+	if meter != nil {
+		meter.written.Store(int64(len(plain)))
+		if seg.RangeLength > 0 {
+			meter.size.Store(seg.RangeLength)
+		}
+	}
 	return int64(len(plain)), gen, nil
 }
 
 // streamToDisk 直接把未加密的分片写进目标文件：不经过内存，大分片也不会占用额外内存。
-func (f *Fetcher) streamToDisk(ctx context.Context, seg Segment, dest string) (int64, uint64, error) {
+func (f *Fetcher) streamToDisk(ctx context.Context, seg Segment, dest string, meter *segmentMeter) (int64, uint64, error) {
 	// 超时覆盖从发请求到读完响应体的全程：服务器发出响应头后停住不动是最难缠的
 	// 卡死形态，只有把 body 读取也放进同一个期限里才兜得住。空闲看门狗再补一刀：
 	// 字节流彻底停止时不必等满总超时。
@@ -918,6 +1039,9 @@ func (f *Fetcher) streamToDisk(ctx context.Context, seg Segment, dest string) (i
 		return 0, gen, watch.Err(ctx, err)
 	}
 	defer drainAndClose(resp.Body)
+	if meter != nil {
+		meter.recordSize(seg, resp)
+	}
 	watch.Touch()
 	body := watch.Reader(resp.Body)
 	f.mu.Lock()
@@ -941,7 +1065,11 @@ func (f *Fetcher) streamToDisk(ctx context.Context, seg Segment, dest string) (i
 	if err != nil {
 		return 0, gen, err
 	}
-	written, copyErr := io.Copy(file, body)
+	var dst io.Writer = file
+	if meter != nil {
+		dst = progressWriter{file: file, meter: meter}
+	}
+	written, copyErr := io.Copy(dst, body)
 	closeErr := file.Close()
 	if copyErr != nil {
 		_ = os.Remove(partPath)

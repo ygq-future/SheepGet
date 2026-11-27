@@ -265,26 +265,35 @@ describe('calculateChunkProgress and calculateChunkDividers algorithm', () => {
 });
 
 describe('aggregateSegmentCells (HLS segment cell bar)', () => {
-  it('returns empty for missing or empty bitmaps', () => {
+  it('returns empty for missing or empty progress', () => {
     expect(aggregateSegmentCells(undefined)).toEqual([]);
     expect(aggregateSegmentCells([])).toEqual([]);
   });
 
   it('maps one segment to one cell when under the cell limit', () => {
-    const done = [true, true, false, false];
-    expect(aggregateSegmentCells(done)).toEqual([1, 1, 0, 0]);
+    const progress = [1, 1, 0, 0];
+    expect(aggregateSegmentCells(progress)).toEqual([1, 1, 0, 0]);
+  });
+
+  it('fills in-flight segments partially instead of waiting for completion', () => {
+    // 下载中的分片按已落盘比例填充：0.5 就是半格，不是 0。
+    expect(aggregateSegmentCells([1, 0.5, 0.25, 0])).toEqual([1, 0.5, 0.25, 0]);
   });
 
   it('fills cells in playlist order, video playlist first then audio', () => {
     // 视频清单 3 片（前 2 片已完成）+ 音轨 2 片（已完成 1 片）：从左到右逐步填充。
-    const done = [true, true, false, true, false];
-    expect(aggregateSegmentCells(done)).toEqual([1, 1, 0, 1, 0]);
+    const progress = [1, 1, 0, 1, 0];
+    expect(aggregateSegmentCells(progress)).toEqual([1, 1, 0, 1, 0]);
+  });
+
+  it('clamps out-of-range ratios to 0..1', () => {
+    expect(aggregateSegmentCells([1.4, -0.2])).toEqual([1, 0]);
   });
 
   it('aggregates long playlists into groups with fractional completion', () => {
     const total = 970; // 超过格子上限，必须聚合
-    const done = Array.from({ length: total }, (_, i) => i < 97); // 前 10% 完成
-    const cells = aggregateSegmentCells(done);
+    const progress = Array.from({ length: total }, (_, i) => (i < 97 ? 1 : 0)); // 前 10% 完成
+    const cells = aggregateSegmentCells(progress);
     expect(cells.length).toBeLessThanOrEqual(160);
     // 组内比例：10% 的整体完成度在聚合后仍然守恒（允许分组取整的少量误差）
     const sum = cells.reduce((a, b) => a + b, 0);

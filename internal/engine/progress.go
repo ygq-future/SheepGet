@@ -16,13 +16,45 @@ const (
 	// （慢速下载不必为几百 KB 重写一遍全部任务）。
 	progressSaveInterval = 500 * time.Millisecond
 	progressSaveBytes    = 1 << 20
+	// speedWindow 是速度结算的时间窗口：速率按「这段时间里发布的字节 / 实际经过的时间」折算。
+	// HLS 分片按整片完成才汇报进度，慢链路上两片之间可能隔好几秒；若按固定的 1 秒时间桶清零，
+	// 这些分片永远落不进同一桶，界面上整段下载都没有速度可显示。窗口以时间而非固定桶衡量，
+	// 跨多秒的一次汇报同样得到正确的平均速率。
+	speedWindow = 1 * time.Second
 )
+
+// speedMeter 把相邻两次进度发布之间的字节差折算成每秒速率。
+// 它只由持有该计量器的发布路径在锁内调用，因此内部不需要额外同步。
+type speedMeter struct {
+	windowStart time.Time
+	windowBytes int64
+	rate        int64
+}
+
+// observe 记入 delta 字节，并在距上次结算满一个窗口时更新速率。
+// 不足一个窗口时沿用上一次结算的速率，避免 60ms 一次的发布把数字抖成噪声。
+func (s *speedMeter) observe(now time.Time, delta int64) int64 {
+	if delta > 0 {
+		s.windowBytes += delta
+	}
+	if s.windowStart.IsZero() {
+		s.windowStart = now
+		return s.rate
+	}
+	if elapsed := now.Sub(s.windowStart); elapsed >= speedWindow {
+		s.rate = int64(float64(s.windowBytes) / elapsed.Seconds())
+		s.windowStart = now
+		s.windowBytes = 0
+	}
+	return s.rate
+}
 
 // progressSink 是传输期间对外发布的唯一出口。
 //
 // 传输侧持有正在被改写的任务对象，外部只应该看到一份此后不会再变的副本，因此这里只做两件事：
-// 按节流回答「此刻要不要一份快照」，以及把收到的副本落盘并广播。速度采样同样来自相邻两次
-// 已发布字节数的差值——为了拿一个数字而共享可变状态，正是这条竞态的由来。
+// 按节流回答「此刻要不要一份快照」，以及把收到的副本落盘并广播。速度同样由这条发布路径自己
+// 结算：把相邻两次已发布字节数的差值折算成每秒速率，不再依赖另一条定时器在任务之间搬运样本，
+// 于是每个事件携带的都是发布这一刻的真实速率。
 //
 // 两件事分属两段：WantsSnapshot 在传输侧的一致性锁内被调用（分片路径是 coord.mu），因此只做
 // 短临界区的记账；PublishSnapshot 要做全量 JSON 落盘与监听者回调，分片路径必须把它留在
@@ -35,10 +67,11 @@ type progressSink struct {
 	runStarted  time.Time // 本轮运行开始的时刻
 
 	mu             sync.Mutex
-	published      int64     // 已发布的字节数：速度采样与节流都以它为基准
-	lastPublish    time.Time // 上一次预约发布窗口的时刻
-	lastSave       time.Time // 上一次落盘的时刻
-	lastSavedBytes int64     // 上一次落盘时的字节数：1MB 门槛按「距上次落盘」计，不是按单个发布窗口
+	published      int64      // 已发布的字节数：速度采样与节流都以它为基准
+	speed          speedMeter // 已发布字节数随时间折算出的速率
+	lastPublish    time.Time  // 上一次预约发布窗口的时刻
+	lastSave       time.Time  // 上一次落盘的时刻
+	lastSavedBytes int64      // 上一次落盘时的字节数：1MB 门槛按「距上次落盘」计，不是按单个发布窗口
 }
 
 func newProgressSink(ctx context.Context, m *Manager, taskID string, baseElapsed int64, runStarted time.Time) *progressSink {
@@ -77,6 +110,7 @@ func (s *progressSink) PublishSnapshot(snapshot *task.Task) {
 	}
 	delta := snapshot.Downloaded - s.published
 	s.published = snapshot.Downloaded
+	speed := s.speed.observe(time.Now(), delta)
 	// 1MB 门槛按「距上次落盘」的字节数算：delta 只是这一个发布窗口（60ms）的量，用它判断会在
 	// 高速链路上让每个窗口都触发一次全库重写。
 	dueSave := s.lastSave.IsZero() ||
@@ -91,15 +125,9 @@ func (s *progressSink) PublishSnapshot(snapshot *task.Task) {
 	if !s.runStarted.IsZero() {
 		snapshot.ElapsedNano = s.baseElapsed + time.Since(s.runStarted).Nanoseconds()
 	}
+	snapshot.Speed = speed
 
 	m := s.manager
-	m.mu.Lock()
-	if delta > 0 {
-		m.speedSamples[s.taskID] += delta
-	}
-	snapshot.Speed = m.taskSpeed[s.taskID]
-	m.mu.Unlock()
-
 	if dueSave && !m.taskDeleted(s.taskID) {
 		_ = m.store.Save(s.ctx, snapshot)
 	}

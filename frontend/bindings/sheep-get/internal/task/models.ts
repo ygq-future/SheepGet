@@ -222,11 +222,11 @@ export class Task {
     "segmentsTotal"?: number;
 
     /**
-     * SegmentDone 是每个分片的完成状态，索引即分片序号（视频清单在前、音轨清单在后拼接）。
-     * 界面据此把进度条画成一格一分片的分段条——和普通 HTTP 的多线程分段同样的视觉，
-     * 否则 HLS 只有一根从头到尾的实心条，多路并发完全看不出来。普通 HTTP 传输为空。
+     * SegmentProgress 是每个分片的完成比例（0..1），索引即分片序号（视频清单在前、音轨清单在后
+     * 拼接）。界面据此把进度条画成一格一分片的分段条——和普通 HTTP 的多线程分段同样的视觉，
+     * 下载中的分片按已落盘字节逐格填充，而不是整片完成才跳一格。普通 HTTP 传输为空。
      */
-    "segmentDone"?: boolean[];
+    "segmentProgress"?: number[];
 
     /**
      * MediaInputs 是本次传输已经落盘、要交给 Media Processor 的输入（分片目录内的文件名）。
@@ -240,6 +240,12 @@ export class Task {
      * 它是「传输已完成」这一事实的唯一记录——处理失败后不能靠重新传输来恢复。
      */
     "transferDone"?: boolean;
+
+    /**
+     * AudioURL 非空表示这是一条音视频分离流任务（如 B 站 DASH .m4s）：URL 为视频流，
+     * AudioURL 为伴随音频流，两者下载完成后交由 Media Processor 无损合并为 .mp4。
+     */
+    "audioUrl"?: string;
 
     /**
      * Bundle 非空表示这是一条 zip 聚合任务：URL 为空，成员与批次事实都在这里。
@@ -310,8 +316,8 @@ export class Task {
         const $$createField25_0 = $$createType3;
         const $$createField28_0 = $$createType4;
         const $$createField29_0 = $$createType6;
-        const $$createField31_0 = $$createType8;
-        const $$createField32_0 = $$createType10;
+        const $$createField32_0 = $$createType8;
+        const $$createField33_0 = $$createType10;
         let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
         if ("chunks" in $$parsedSource) {
             $$parsedSource["chunks"] = $$createField24_0($$parsedSource["chunks"]);
@@ -319,17 +325,17 @@ export class Task {
         if ("media" in $$parsedSource) {
             $$parsedSource["media"] = $$createField25_0($$parsedSource["media"]);
         }
-        if ("segmentDone" in $$parsedSource) {
-            $$parsedSource["segmentDone"] = $$createField28_0($$parsedSource["segmentDone"]);
+        if ("segmentProgress" in $$parsedSource) {
+            $$parsedSource["segmentProgress"] = $$createField28_0($$parsedSource["segmentProgress"]);
         }
         if ("mediaInputs" in $$parsedSource) {
             $$parsedSource["mediaInputs"] = $$createField29_0($$parsedSource["mediaInputs"]);
         }
         if ("bundle" in $$parsedSource) {
-            $$parsedSource["bundle"] = $$createField31_0($$parsedSource["bundle"]);
+            $$parsedSource["bundle"] = $$createField32_0($$parsedSource["bundle"]);
         }
         if ("progressDisplay" in $$parsedSource) {
-            $$parsedSource["progressDisplay"] = $$createField32_0($$parsedSource["progressDisplay"]);
+            $$parsedSource["progressDisplay"] = $$createField33_0($$parsedSource["progressDisplay"]);
         }
         return new Task($$parsedSource as Partial<Task>);
     }

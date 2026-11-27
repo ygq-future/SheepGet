@@ -181,14 +181,14 @@ export class DownloadConfig {
      * Creates a new DownloadConfig instance from a string or object.
      */
     static createFrom($$source: any = {}): DownloadConfig {
-        const $$createField12_0 = $$createType2;
         const $$createField13_0 = $$createType2;
+        const $$createField14_0 = $$createType2;
         let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
         if ("builtinCategories" in $$parsedSource) {
-            $$parsedSource["builtinCategories"] = $$createField12_0($$parsedSource["builtinCategories"]);
+            $$parsedSource["builtinCategories"] = $$createField13_0($$parsedSource["builtinCategories"]);
         }
         if ("customCategories" in $$parsedSource) {
-            $$parsedSource["customCategories"] = $$createField13_0($$parsedSource["customCategories"]);
+            $$parsedSource["customCategories"] = $$createField14_0($$parsedSource["customCategories"]);
         }
         return new DownloadConfig($$parsedSource as Partial<DownloadConfig>);
     }

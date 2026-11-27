@@ -38,8 +38,8 @@ func BenchmarkDownloadProgressReporting(b *testing.B) {
 		b.StartTimer()
 
 		_, err := newTestFetcher().Download(context.Background(), pl, dir, 8,
-			func(_, _ int64, _, _ int, completedIndices []int) {
-				for _, idx := range completedIndices {
+			func(p hls.Progress) {
+				for _, idx := range p.CompletedIndices {
 					bitmap[idx] = true
 				}
 			})

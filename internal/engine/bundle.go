@@ -685,6 +685,7 @@ type bundleProgress struct {
 	lastSave       time.Time
 	lastSavedBytes int64
 	published      int64
+	speed          speedMeter
 }
 
 func (p *bundleProgress) snapshotLocked(t *task.Task, forceEvent, forceSave bool) (*task.Task, *task.Task) {
@@ -720,11 +721,9 @@ func (p *bundleProgress) publish(event, full *task.Task) {
 	event.ElapsedNano = elapsed
 
 	p.manager.mu.Lock()
-	if delta := event.Downloaded - p.published; delta > 0 {
-		p.manager.speedSamples[p.taskID] += delta
-	}
+	delta := max(event.Downloaded-p.published, 0)
 	p.published = event.Downloaded
-	event.Speed = p.manager.taskSpeed[p.taskID]
+	event.Speed = p.speed.observe(time.Now(), delta)
 	p.manager.mu.Unlock()
 
 	if !p.manager.taskDeleted(p.taskID) {

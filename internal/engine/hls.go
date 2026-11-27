@@ -359,16 +359,17 @@ func (m *Manager) runHLSTransfer(ctx context.Context, t *task.Task, sink Transfe
 		"task", t.ID, "playlist", logging.SafeURL(t.Media.PlaylistURL),
 		"variant", t.Media.Variant, "concurrency", concurrency)
 
-	// 音视频分离时分两条清单先后下载，各自的字节数都从 0 起算。任务级的进度必须单调，
-	// 否则进度条会往回走；因此这里只报一遍最大值，最后一段音轨下载期间进度停在画面那一侧，
-	// 完成时一次性补到 100%。分片计数则跨两条清单累计：界面用「分片 N/M」展示并发的
-	// 分片下载，总数是两条清单之和，中途换清单时数字不会先退回再增长。
-	// SegmentDone 把每个分片的完成状态按同样顺序拼成一张位图，界面据此把进度条
-	// 画成一格一分片的分段条——否则 HLS 只有一根实心条，多路并发完全看不出来。
+	// 音视频分离时分两条清单先后下载。任务级的字节进度按「已完成的清单 + 当前清单的实时字节」
+	// 累加，因此换清单时不会退回，音轨下载期间速度也继续可见；同时只报历史最大值，保证单调。
+	// 分片计数跨两条清单累计：界面用「分片 N/M」展示并发的分片下载，总数是两条清单之和，
+	// 中途换清单时数字不会先退回再增长。
+	// SegmentProgress 按同样顺序记录每个分片的完成比例，界面据此把进度条画成一格一分片的分段条，
+	// 并且下载中的那几格会按已落盘字节逐格填充，而不是整片完成才跳一格。
 	totalSegments := segmentCount(sel.VideoPlaylist) + segmentCount(sel.AudioPlaylist)
-	segmentDone := make([]bool, totalSegments)
-	t.SegmentDone = segmentDone
+	segmentProgress := make([]float64, totalSegments)
+	t.SegmentProgress = segmentProgress
 	var reported int64
+	var streamBase int64
 	segmentsDone := 0
 	offset := 0
 	inputs := &hls.Inputs{}
@@ -396,23 +397,29 @@ func (m *Manager) runHLSTransfer(ctx context.Context, t *task.Task, sink Transfe
 		pl := stream.playlist
 		base := offset
 		offset += len(pl.Segments)
-		part, dlErr := f.DownloadWithPrefix(ctx, pl, dir, stream.prefix, concurrency, func(downloaded, _ int64, completed, _ int, completedIndices []int) {
-			// 回调只带自上次以来的增量，并进任务位图是 O(1) 的；每个分片都复制整张位图的话，
+		var streamLive int64
+		part, dlErr := f.DownloadWithPrefix(ctx, pl, dir, stream.prefix, concurrency, func(p hls.Progress) {
+			// 回调只带自上次以来的完成增量，并进任务数组是 O(1) 的；每个分片都复制整张状态的话，
 			// 数千分片的清单会产生平方级的分配。切片头本身不再替换。
-			for _, idx := range completedIndices {
-				segmentDone[base+idx] = true
+			for _, idx := range p.CompletedIndices {
+				segmentProgress[base+idx] = 1
 			}
+			copy(segmentProgress[base:base+len(p.SegmentRatios)], p.SegmentRatios)
 			t.SegmentsTotal = totalSegments
-			t.SegmentsDone = segmentsDone + completed
-			if downloaded > reported {
-				reported = downloaded
+			t.SegmentsDone = segmentsDone + p.Completed
+			if p.Downloaded > streamLive {
+				streamLive = p.Downloaded
+				if cumulative := streamBase + streamLive; cumulative > reported {
+					reported = cumulative
+				}
 			}
-			// 这里由清单的分片工作协程调用，且被 hls 侧的锁串行化：任务对象此刻没有第二个
-			// 写方，因此可以直接按当前状态取一份自有副本交出去。字节数没有前进时也要汇报——
-			// 分片计数在变，界面靠它显示「分片 N/M」。
+			// 这里由清单的分片工作协程或进度计时节拍调用，且被 hls 侧的锁串行化：任务对象此刻
+			// 没有第二个写方，因此可以直接按当前状态取一份自有副本交出去。字节数没有前进时也要
+			// 汇报——分片计数在变，界面靠它显示「分片 N/M」。
 			publishProgress(t, reported, sink)
 		})
 		segmentsDone += len(pl.Segments)
+		streamBase += streamLive
 		if part != nil {
 			inputs.Init = append(inputs.Init, part.Init...)
 			inputs.Segments = append(inputs.Segments, part.Segments...)

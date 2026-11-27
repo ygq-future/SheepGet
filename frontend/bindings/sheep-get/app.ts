@@ -194,7 +194,10 @@ export function IsProgressWindowAlwaysOnTop(): $CancellablePromise<boolean> {
 }
 
 /**
- * ListTasks lists all tasks
+ * ListTasks lists all tasks.
+ * 
+ * 交给前端的一律是事件视图：zip 聚合任务的成员明细（含成员请求头）只用于后端续传与打包，
+ * 没有展示价值，也不能随一次列表读取进入前端进程。
  */
 export function ListTasks(): $CancellablePromise<(task$0.Task | null)[]> {
     return $Call.ByID(3109076673).then(($result: any) => {
@@ -436,6 +439,14 @@ export function SetFileInfoWindowHeight(height: number): $CancellablePromise<voi
  */
 export function SetProgressWindowHeight(height: number): $CancellablePromise<void> {
     return $Call.ByID(2403510243, height);
+}
+
+/**
+ * SetTrayTooltipUpdater 接上托盘提示的写入面，并立即写入当前提示：
+ * 注册发生在更新检查回写之前也能先显示版本，之后每次检查结论都会回写。
+ */
+export function SetTrayTooltipUpdater(updater: any): $CancellablePromise<void> {
+    return $Call.ByID(785955463, updater);
 }
 
 /**

@@ -153,10 +153,10 @@ type Task struct {
 	// 「正在并发抓取分片」对用户才是可见的。普通 HTTP 传输两个字段都是 0，界面不显示。
 	SegmentsDone  int `json:"segmentsDone,omitempty"`
 	SegmentsTotal int `json:"segmentsTotal,omitempty"`
-	// SegmentDone 是每个分片的完成状态，索引即分片序号（视频清单在前、音轨清单在后拼接）。
-	// 界面据此把进度条画成一格一分片的分段条——和普通 HTTP 的多线程分段同样的视觉，
-	// 否则 HLS 只有一根从头到尾的实心条，多路并发完全看不出来。普通 HTTP 传输为空。
-	SegmentDone []bool `json:"segmentDone,omitempty"`
+	// SegmentProgress 是每个分片的完成比例（0..1），索引即分片序号（视频清单在前、音轨清单在后
+	// 拼接）。界面据此把进度条画成一格一分片的分段条——和普通 HTTP 的多线程分段同样的视觉，
+	// 下载中的分片按已落盘字节逐格填充，而不是整片完成才跳一格。普通 HTTP 传输为空。
+	SegmentProgress []float64 `json:"segmentProgress,omitempty"`
 	// MediaInputs 是本次传输已经落盘、要交给 Media Processor 的输入（分片目录内的文件名）。
 	// 传输与处理是两条不同的失败路径（ADR-0004）：有了它，重试处理直接用现成输入，
 	// 不必再为取一次清单把网络再走一遍。
@@ -214,7 +214,7 @@ func (t *Task) EffectiveURL() string {
 }
 
 // Clone returns a copy that shares nothing mutable with the original: the slices written during
-// a transfer (Chunks, SegmentDone) and the request credentials are duplicated.
+// a transfer (Chunks, SegmentProgress) and the request credentials are duplicated.
 //
 // 传输期间任务对象仍在被改写（分片由工作协程并发更新），而持久化与事件广播都会读出整个结构，
 // 因此跨模块交出任务之前一律先 Clone：调用方拿到的是自有副本，此后谁也改不动它。
@@ -227,9 +227,9 @@ func (t *Task) Clone() *Task {
 		cloned.Chunks = make([]Chunk, len(t.Chunks))
 		copy(cloned.Chunks, t.Chunks)
 	}
-	if len(t.SegmentDone) > 0 {
-		cloned.SegmentDone = make([]bool, len(t.SegmentDone))
-		copy(cloned.SegmentDone, t.SegmentDone)
+	if len(t.SegmentProgress) > 0 {
+		cloned.SegmentProgress = make([]float64, len(t.SegmentProgress))
+		copy(cloned.SegmentProgress, t.SegmentProgress)
 	}
 	if t.RequestHeaders != nil {
 		cloned.RequestHeaders = t.RequestHeaders.Clone()
@@ -272,7 +272,7 @@ func (t *Task) EventView() *Task {
 	bundle.Members = nil
 	view.Bundle = &bundle
 	view.Chunks = nil
-	view.SegmentDone = nil
+	view.SegmentProgress = nil
 	if t.RequestHeaders != nil {
 		view.RequestHeaders = t.RequestHeaders.Clone()
 	}

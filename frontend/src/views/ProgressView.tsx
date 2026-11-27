@@ -810,16 +810,15 @@ export function ProgressView() {
                               /* 收集阶段没有下载字节：用不确定态表示「正在等待 Agent 登记」，
                                  不伪造一个 0% 或持续增长的百分比。 */
                               <div className="h-full w-full animate-pulse rounded-full bg-[var(--accent)]/30" />
-                            ) : t.segmentDone && t.segmentDone.length > 1 ? (
-                              /* HLS 分段格子条：一格一分片（长清单按组聚合），完成一格亮一格。
-                                 和普通 HTTP 的多线程分段同样的视觉——多路并发抓分片要看得见，
-                                 不能是一根从头到尾的实心条。放最前：HLS 多数大小未知，
-                                 落到后面的 unknown-size 分支就只剩 indeterminate 动画了。 */
+                            ) : t.segmentProgress && t.segmentProgress.length > 1 ? (
+                              /* HLS 分段格子条：一格一分片（长清单按组聚合），按已落盘字节实时填充。
+                                 分片之间画出独立的分隔线：每格都可能是部分填充，只靠 flex gap 在
+                                 高 DPI 缩放下会糊成一整条，看不出分段结构。 */
                               (() => {
-                                const cells = aggregateSegmentCells(t.segmentDone);
+                                const cells = aggregateSegmentCells(t.segmentProgress);
                                 const isSegmentError = t.status === taskModels.Status.StatusError;
                                 return (
-                                  <div className="absolute inset-0 flex items-stretch gap-[1px]">
+                                  <div className="absolute inset-0 flex items-stretch">
                                     {cells.map((ratio, i) => (
                                       <div
                                         key={i}
@@ -837,6 +836,10 @@ export function ProgressView() {
                                             }`}
                                             style={{ width: `${ratio * 100}%` }}
                                           />
+                                        )}
+                                        {/* 分片分隔线画在填充之上：无论这格填到多少，边界都在。 */}
+                                        {i < cells.length - 1 && (
+                                          <div className="pointer-events-none absolute inset-y-0 right-0 z-10 w-[1px] bg-[var(--bg-app)]" />
                                         )}
                                       </div>
                                     ))}

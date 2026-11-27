@@ -182,8 +182,6 @@ type Manager struct {
 	// deletedTasks 是运行期间被删除的任务的墓碑：在途的进度/收尾写库不能把它复活。
 	deletedTasks map[string]struct{}
 	taskDone     map[string]chan struct{}
-	taskSpeed    map[string]int64
-	speedSamples map[string]int64
 	listeners    []TaskListener
 	wg           sync.WaitGroup
 	closed       bool
@@ -235,8 +233,6 @@ func NewManager(store task.TaskStore, downloader *HTTPDownloader, cfg Config) *M
 		executingTasks: make(map[string]context.CancelFunc),
 		deletedTasks:   make(map[string]struct{}),
 		taskDone:       make(map[string]chan struct{}),
-		taskSpeed:      make(map[string]int64),
-		speedSamples:   make(map[string]int64),
 		probeCache:     make(map[string]probeCacheEntry),
 		probeFlight:    make(map[string]*probeFlightCall),
 	}
@@ -248,7 +244,6 @@ func NewManager(store task.TaskStore, downloader *HTTPDownloader, cfg Config) *M
 	downloader.SetDefaultConcurrency(cfg.DefaultConnectionsPerTask)
 	m.limiter = ratelimit.New(cfg.SpeedLimitKB)
 	downloader.SetLimiter(m.limiter)
-	go m.speedTicker()
 	return m
 }
 func (m *Manager) AddListener(l TaskListener) {
@@ -1931,26 +1926,6 @@ func (m *Manager) finishTask(taskID string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	delete(m.activeTasks, taskID)
-	delete(m.taskSpeed, taskID)
-	delete(m.speedSamples, taskID)
-}
-
-func (m *Manager) speedTicker() {
-	ticker := time.NewTicker(1 * time.Second)
-	defer ticker.Stop()
-
-	for range ticker.C {
-		m.mu.Lock()
-		if m.closed {
-			m.mu.Unlock()
-			return
-		}
-		for id, delta := range m.speedSamples {
-			m.taskSpeed[id] = delta
-			m.speedSamples[id] = 0
-		}
-		m.mu.Unlock()
-	}
 }
 
 // Close stops the manager and cancels all running tasks.

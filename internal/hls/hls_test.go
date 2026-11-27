@@ -449,12 +449,12 @@ func TestDownloadReportsProgress(t *testing.T) {
 	done := make([]bool, 2)
 	maxDelta := 0
 	_, err := newTestFetcher().Download(context.Background(), pl, t.TempDir(), 2,
-		func(downloaded, _ int64, completed, totalCount int, completedIndices []int) {
+		func(p hls.Progress) {
 			mu.Lock()
 			defer mu.Unlock()
-			lastDownloaded, lastCompleted, lastTotal = downloaded, completed, totalCount
-			maxDelta = max(maxDelta, len(completedIndices))
-			for _, idx := range completedIndices {
+			lastDownloaded, lastCompleted, lastTotal = p.Downloaded, p.Completed, p.TotalCount
+			maxDelta = max(maxDelta, len(p.CompletedIndices))
+			for _, idx := range p.CompletedIndices {
 				done[idx] = true
 			}
 		})
@@ -476,6 +476,63 @@ func TestDownloadReportsProgress(t *testing.T) {
 	// 每次回调只带自上次以来的增量：整张位图复制会让分片数上千时变成平方级分配。
 	if maxDelta > 1 {
 		t.Fatalf("单次回调带了 %d 个分片，期望每次只带一个增量", maxDelta)
+	}
+}
+
+// TestDownloadReportsInFlightSegmentBytes 固定「进行中的分片也要有进度」这条口径：
+// 服务器慢慢吐出响应体时，回调必须在中途就带上已落盘字节与 0~1 之间的分片比例，
+// 而不是等整片落盘才第一次汇报——否则界面上速度与格子会整段停住，最后一起跳。
+func TestDownloadReportsInFlightSegmentBytes(t *testing.T) {
+	const payloadSize = 512 * 1024
+	payload := bytes.Repeat([]byte("x"), payloadSize)
+	playlist := "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-VERSION:3\n#EXTINF:6.000,\nseg0.ts\n#EXT-X-ENDLIST\n"
+
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, ".m3u8") {
+			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+			_, _ = io.WriteString(w, playlist)
+			return
+		}
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", payloadSize))
+		flusher, _ := w.(http.Flusher)
+		piece := payloadSize / 8
+		for i := range 8 {
+			_, _ = w.Write(payload[i*piece : (i+1)*piece])
+			if flusher != nil {
+				flusher.Flush()
+			}
+			time.Sleep(80 * time.Millisecond)
+		}
+	}))
+	defer slow.Close()
+
+	pl := parseBody(t, slow.URL+"/media.m3u8", playlist)
+	var mu sync.Mutex
+	var sawPartial bool
+	var partialRatio float64
+	_, err := newTestFetcher().Download(context.Background(), pl, t.TempDir(), 1,
+		func(p hls.Progress) {
+			if p.Completed != 0 || p.Downloaded <= 0 {
+				return
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			sawPartial = true
+			for _, ratio := range p.SegmentRatios {
+				partialRatio = max(partialRatio, ratio)
+			}
+		})
+	if err != nil {
+		t.Fatalf("下载失败: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if !sawPartial {
+		t.Fatal("整片落盘之前没有任何进度回调：进行中的分片字节没有被汇报")
+	}
+	if partialRatio <= 0 || partialRatio >= 1 {
+		t.Fatalf("进行中的分片比例应在 0~1 之间，实际 %v", partialRatio)
 	}
 }
 
@@ -501,11 +558,11 @@ func TestDownloadProgressDeltasCoverEverySegmentOnce(t *testing.T) {
 	seen := make(map[int]int, len(names))
 	var batches []int
 	_, err := newTestFetcher().Download(context.Background(), pl, dir, 3,
-		func(_, _ int64, _, _ int, completedIndices []int) {
+		func(p hls.Progress) {
 			mu.Lock()
 			defer mu.Unlock()
-			batches = append(batches, len(completedIndices))
-			for _, idx := range completedIndices {
+			batches = append(batches, len(p.CompletedIndices))
+			for _, idx := range p.CompletedIndices {
 				seen[idx]++
 			}
 		})

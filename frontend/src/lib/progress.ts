@@ -107,27 +107,28 @@ export function isProcessingFailure(t: taskModels.Task): boolean {
 export const SEGMENT_CELL_LIMIT = 160;
 
 /**
- * 把 HLS 分片完成位图折算成进度条上的分段格子：每格一个 0~1 的完成比例。
- * 分片数不超过上限时一格一分片；超过时相邻分片合并成一组，按组内完成比例填充，
+ * 把 HLS 分片完成比例折算成进度条上的分段格子：每格一个 0~1 的填充比例。
+ * 分片数不超过上限时一格一分片；超过时相邻分片合并成一组，按组内平均值填充，
  * 让「多路并发抓分片」在任何分片数下都看得见（整条从左到右逐步填充）。
+ * 比例来自后端按已落盘字节算出的实时值，下载中的分片因此会逐格增长，而不是整片完成才跳一格。
  */
 export function aggregateSegmentCells(
-  done: boolean[] | undefined,
+  progress: number[] | undefined,
   maxCells: number = SEGMENT_CELL_LIMIT,
 ): number[] {
-  if (!done || done.length === 0) {
+  if (!progress || progress.length === 0) {
     return [];
   }
-  const total = done.length;
+  const total = progress.length;
   const groupSize = Math.ceil(total / Math.min(maxCells, total));
   const cells: number[] = [];
   for (let start = 0; start < total; start += groupSize) {
     const end = Math.min(start + groupSize, total);
-    let finished = 0;
+    let filled = 0;
     for (let i = start; i < end; i++) {
-      if (done[i]) finished++;
+      filled += Math.min(1, Math.max(0, progress[i] ?? 0));
     }
-    cells.push(finished / (end - start));
+    cells.push(filled / (end - start));
   }
   return cells;
 }

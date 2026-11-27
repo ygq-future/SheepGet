@@ -120,3 +120,47 @@ func TestProgressSinkWaitsForOneMegabyteBetweenSaves(t *testing.T) {
 		t.Fatalf("expected a write once 1MB accumulated since the last save, got %d writes", got)
 	}
 }
+
+// TestSpeedMeterMeasuresElapsedTimeBetweenBursts 固定分片式进度的速率口径。
+//
+// HLS 按整片完成汇报，慢链路上两片之间可能隔好几秒；速率必须按真实经过的时间折算，
+// 而不是「1 秒桶里有没有字节」。这里 7 秒推进一次，速率应当是这几秒的平均值，而不是 0。
+func TestSpeedMeterMeasuresElapsedTimeBetweenBursts(t *testing.T) {
+	var meter speedMeter
+	start := time.Now()
+	if got := meter.observe(start, 0); got != 0 {
+		t.Fatalf("expected no rate before any bytes, got %d", got)
+	}
+
+	const burst = 3 << 20
+	want := int64(float64(burst) / (7 * time.Second).Seconds())
+	if got := meter.observe(start.Add(7*time.Second), burst); got != want {
+		t.Fatalf("expected burst averaged over the 7s gap (%d B/s), got %d", want, got)
+	}
+
+	// 同一窗口内的下一帧沿用上一次结算值，不被 60ms 级发布抖动成噪声。
+	if got := meter.observe(start.Add(7*time.Second+progressPublishInterval), 0); got != want {
+		t.Fatalf("expected the settled rate to hold inside the window, got %d", got)
+	}
+
+	// 窗口走完且没有新字节：速率归零，不把旧值一直挂在界面上。
+	if got := meter.observe(start.Add(9*time.Second), 0); got != 0 {
+		t.Fatalf("expected a stalled window to report zero, got %d", got)
+	}
+}
+
+// TestProgressSinkReportsSpeedForSparseProgress 固定发布路径的接线：
+// 两次发布相隔超过一个速度窗口时，第二份快照必须带上折算后的速率。
+func TestProgressSinkReportsSpeedForSparseProgress(t *testing.T) {
+	mgr, _ := newFinalizeTestManager(t)
+	sink := newProgressSink(context.Background(), mgr, "task", 0, time.Now())
+
+	sink.PublishSnapshot(&task.Task{ID: "task"})
+	time.Sleep(speedWindow + 50*time.Millisecond)
+
+	sparse := &task.Task{ID: "task", Downloaded: 4 << 20}
+	sink.PublishSnapshot(sparse)
+	if sparse.Speed <= 0 {
+		t.Fatalf("expected a non-zero speed for progress reported after a long gap, got %d", sparse.Speed)
+	}
+}
