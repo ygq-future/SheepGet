@@ -4,10 +4,15 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { ProgressView } from './ProgressView';
 import * as taskModels from '../../bindings/sheep-get/internal/task/models';
 import { Event } from '../lib/protocol.generated';
+import * as configModels from '../../bindings/sheep-get/internal/config/models';
+import { useSettingsStore } from '../stores/settings';
 
 const bindings = vi.hoisted(() => ({
   listTasks: vi.fn(),
+  getSettings: vi.fn<() => Promise<configModels.Settings | null>>(() => Promise.resolve(null)),
   hideProgressWindow: vi.fn(),
+  openFile: vi.fn(() => Promise.resolve()),
+  openFolder: vi.fn(() => Promise.resolve()),
   sealBundleTask: vi.fn(),
   deleteTask: vi.fn(() => Promise.resolve()),
 }));
@@ -17,16 +22,16 @@ const eventHandlers = vi.hoisted(() => new Map<string, (event: unknown) => void>
 
 vi.mock('../../bindings/sheep-get/app', () => ({
   ListTasks: bindings.listTasks,
-  GetSettings: vi.fn(() => Promise.resolve(null)),
+  GetSettings: bindings.getSettings,
   UpdateSettings: vi.fn(),
-  GetStorageInfo: vi.fn(() => Promise.resolve(null)),
+  GetStorageInfo: vi.fn(() => Promise.resolve({ mode: 'installed', dataDir: '' })),
   IsProgressWindowAlwaysOnTop: vi.fn(() => Promise.resolve(false)),
   ToggleProgressWindowAlwaysOnTop: vi.fn(() => Promise.resolve(false)),
   SetProgressWindowHeight: vi.fn(),
   HideProgressWindow: bindings.hideProgressWindow,
   MinimiseProgressWindow: vi.fn(),
-  OpenFile: vi.fn(),
-  OpenFolder: vi.fn(),
+  OpenFile: bindings.openFile,
+  OpenFolder: bindings.openFolder,
   PauseTask: vi.fn(),
   ResumeTask: vi.fn(),
   RetryTask: vi.fn(),
@@ -83,15 +88,51 @@ function downloadingTask(filename: string): taskModels.Task {
   });
 }
 
+function pausedTask(filename: string): taskModels.Task {
+  return new taskModels.Task({
+    id: `task-${filename}`,
+    url: `https://example.com/${filename}`,
+    filename,
+    directory: 'C:/Downloads',
+    totalBytes: 2048,
+    downloaded: 512,
+    speed: 0,
+    status: taskModels.Status.StatusPaused,
+    maxConcurrency: 8,
+    resumable: true,
+    createdAt: '2026-10-28T00:00:00.000Z',
+    updatedAt: '2026-10-28T00:00:00.000Z',
+  });
+}
+
+function makeSettings(overrides?: Partial<configModels.DownloadConfig>): configModels.Settings {
+  return new configModels.Settings({
+    download: new configModels.DownloadConfig({
+      showProgressWindow: true,
+      keepCompletedInfo: true,
+      focusProgressWindowOnComplete: true,
+      autoRemoveCompletedOnOpen: false,
+      ...overrides,
+    }),
+  });
+}
+
 describe('ProgressView', () => {
   afterEach(() => {
     cleanup();
     vi.unstubAllGlobals();
     eventHandlers.clear();
     bindings.listTasks.mockReset();
+    bindings.getSettings.mockReset();
+    bindings.getSettings.mockResolvedValue(null);
     bindings.hideProgressWindow.mockReset();
+    bindings.openFile.mockReset();
+    bindings.openFile.mockResolvedValue(undefined);
+    bindings.openFolder.mockReset();
+    bindings.openFolder.mockResolvedValue(undefined);
     bindings.sealBundleTask.mockReset();
     bindings.deleteTask.mockReset();
+    useSettingsStore.setState({ settings: null });
   });
 
   it('renders an active download from the task list', async () => {
@@ -275,5 +316,164 @@ describe('ProgressView', () => {
       expect(screen.queryByText('确认删除下载任务')).toBeNull();
     });
     expect(bindings.deleteTask).not.toHaveBeenCalled();
+  });
+
+  it('closes progress window after opening file when autoRemoveCompletedOnOpen is enabled and only paused tasks remain', async () => {
+    vi.stubGlobal('ResizeObserver', ResizeObserverStub);
+    bindings.getSettings.mockResolvedValue(makeSettings({ autoRemoveCompletedOnOpen: true }));
+    const paused = pausedTask('paused-archive.zip');
+    const active = downloadingTask('new-release.exe');
+    bindings.listTasks.mockResolvedValue([paused, active]);
+
+    render(<ProgressView />);
+    expect(await screen.findByText('new-release.exe')).toBeTruthy();
+    expect(screen.getByText('paused-archive.zip')).toBeTruthy();
+
+    act(() => {
+      eventHandlers.get(Event.TaskUpdated)?.({
+        data: {
+          ...active,
+          downloaded: active.totalBytes,
+          status: taskModels.Status.StatusCompleted,
+        },
+      });
+    });
+
+    expect(await screen.findByText('打开文件')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: '打开文件' }));
+
+    await vi.waitFor(() => {
+      expect(bindings.openFile).toHaveBeenCalledWith('C:/Downloads/new-release.exe');
+      expect(bindings.hideProgressWindow).toHaveBeenCalled();
+    });
+    expect(screen.queryByText('打开文件')).toBeNull();
+  });
+
+  it('closes progress window after opening folder when autoRemoveCompletedOnOpen is enabled and only paused tasks remain', async () => {
+    vi.stubGlobal('ResizeObserver', ResizeObserverStub);
+    bindings.getSettings.mockResolvedValue(makeSettings({ autoRemoveCompletedOnOpen: true }));
+    const paused = pausedTask('paused-video.mp4');
+    const active = downloadingTask('fresh-video.mp4');
+    bindings.listTasks.mockResolvedValue([paused, active]);
+
+    render(<ProgressView />);
+    expect(await screen.findByText('fresh-video.mp4')).toBeTruthy();
+
+    act(() => {
+      eventHandlers.get(Event.TaskUpdated)?.({
+        data: {
+          ...active,
+          downloaded: active.totalBytes,
+          status: taskModels.Status.StatusCompleted,
+        },
+      });
+    });
+
+    expect(await screen.findByText('打开文件夹')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: '打开文件夹' }));
+
+    await vi.waitFor(() => {
+      expect(bindings.openFolder).toHaveBeenCalledWith('C:/Downloads');
+      expect(bindings.hideProgressWindow).toHaveBeenCalled();
+    });
+  });
+
+  it('keeps progress window open when another download is still running alongside a paused task', async () => {
+    vi.stubGlobal('ResizeObserver', ResizeObserverStub);
+    bindings.getSettings.mockResolvedValue(makeSettings({ autoRemoveCompletedOnOpen: true }));
+    const paused = pausedTask('paused-old.zip');
+    const first = downloadingTask('first.zip');
+    const second = downloadingTask('second.zip');
+    bindings.listTasks.mockResolvedValue([paused, first, second]);
+
+    render(<ProgressView />);
+    expect(await screen.findByText('first.zip')).toBeTruthy();
+    expect(screen.getByText('second.zip')).toBeTruthy();
+
+    act(() => {
+      eventHandlers.get(Event.TaskUpdated)?.({
+        data: {
+          ...first,
+          downloaded: first.totalBytes,
+          status: taskModels.Status.StatusCompleted,
+        },
+      });
+    });
+
+    expect(await screen.findByText('打开文件')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: '打开文件' }));
+
+    await vi.waitFor(() => {
+      expect(bindings.openFile).toHaveBeenCalledWith('C:/Downloads/first.zip');
+      expect(screen.queryByText('first.zip')).toBeNull();
+    });
+    expect(bindings.hideProgressWindow).not.toHaveBeenCalled();
+
+    act(() => {
+      eventHandlers.get(Event.TaskUpdated)?.({
+        data: {
+          ...second,
+          downloaded: second.totalBytes,
+          status: taskModels.Status.StatusCompleted,
+        },
+      });
+    });
+
+    expect(await screen.findByText('打开文件')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: '打开文件' }));
+
+    await vi.waitFor(() => {
+      expect(bindings.openFile).toHaveBeenCalledWith('C:/Downloads/second.zip');
+      expect(bindings.hideProgressWindow).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it('closes progress window on dismissing completed info or when keepCompletedInfo is false with paused tasks', async () => {
+    vi.stubGlobal('ResizeObserver', ResizeObserverStub);
+    bindings.getSettings.mockResolvedValue(makeSettings({ keepCompletedInfo: false }));
+    const paused = pausedTask('paused-bg.zip');
+    const active = downloadingTask('auto-close.zip');
+    bindings.listTasks.mockResolvedValue([paused, active]);
+
+    render(<ProgressView />);
+    expect(await screen.findByText('auto-close.zip')).toBeTruthy();
+
+    act(() => {
+      eventHandlers.get(Event.TaskUpdated)?.({
+        data: {
+          ...active,
+          downloaded: active.totalBytes,
+          status: taskModels.Status.StatusCompleted,
+        },
+      });
+    });
+
+    await vi.waitFor(() => expect(bindings.hideProgressWindow).toHaveBeenCalled());
+  });
+
+  it('closes progress window when dismissing the last completed card and only paused tasks remain', async () => {
+    vi.stubGlobal('ResizeObserver', ResizeObserverStub);
+    bindings.getSettings.mockResolvedValue(makeSettings({ keepCompletedInfo: true }));
+    const paused = pausedTask('paused-item.zip');
+    const active = downloadingTask('done-item.zip');
+    bindings.listTasks.mockResolvedValue([paused, active]);
+
+    render(<ProgressView />);
+    expect(await screen.findByText('done-item.zip')).toBeTruthy();
+
+    act(() => {
+      eventHandlers.get(Event.TaskUpdated)?.({
+        data: {
+          ...active,
+          downloaded: active.totalBytes,
+          status: taskModels.Status.StatusCompleted,
+        },
+      });
+    });
+
+    const dismissBtn = await screen.findByTitle('从进度窗口移除');
+    fireEvent.click(dismissBtn);
+
+    await vi.waitFor(() => expect(bindings.hideProgressWindow).toHaveBeenCalled());
   });
 });

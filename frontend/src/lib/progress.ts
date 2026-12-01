@@ -103,6 +103,19 @@ export function isProcessingFailure(t: taskModels.Task): boolean {
   );
 }
 
+/**
+ * 判断任务是否处于「进行中 / 等待调度」状态（下载中、处理中、收集中、排队中）。
+ * 已暂停或已失败的任务不会自行继续推进：主界面「打开进度窗口」与进度窗口自动收窗共用此判定。
+ */
+export function isInProgressTask(t: taskModels.Task): boolean {
+  return (
+    t.status === taskModels.Status.StatusDownloading ||
+    t.status === taskModels.Status.StatusProcessing ||
+    t.status === taskModels.Status.StatusCollecting ||
+    t.status === taskModels.Status.StatusQueued
+  );
+}
+
 /** 分段格子数上限：长视频分片可达上千，格子按组聚合后视觉密度保持稳定。 */
 export const SEGMENT_CELL_LIMIT = 160;
 

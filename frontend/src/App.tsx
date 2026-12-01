@@ -47,6 +47,7 @@ import {
   shouldDefaultDeleteDiskFileForBatch,
 } from './lib/taskDelete';
 import { executeTaskControlAction } from './lib/taskControl';
+import { isInProgressTask } from './lib/progress';
 const SettingsPanel = lazy(() =>
   import('./components/SettingsPanel').then((m) => ({ default: m.SettingsPanel })),
 );
@@ -391,13 +392,7 @@ export function App() {
       return;
     }
 
-    const hasActive = tasks.some(
-      (t) =>
-        t.status === task.Status.StatusDownloading ||
-        t.status === task.Status.StatusProcessing ||
-        t.status === task.Status.StatusQueued ||
-        t.status === task.Status.StatusCollecting,
-    );
+    const hasActive = tasks.some(isInProgressTask);
     if (hasActive) {
       void ShowProgressWindow('');
       return;

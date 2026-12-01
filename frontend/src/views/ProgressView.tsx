@@ -1,4 +1,4 @@
-import { useEffect, useState, useMemo, useRef } from 'react';
+import { useEffect, useState, useMemo, useRef, useCallback } from 'react';
 import { Events } from '@wailsio/runtime';
 import { AnimatePresence, motion, LayoutGroup } from 'motion/react';
 import { unwrapEventData } from '../lib/utils';
@@ -51,6 +51,7 @@ import {
   aggregateSegmentCells,
   isProcessingFailure,
   calculateUnknownSizeProgress,
+  isInProgressTask,
 } from '../lib/progress';
 
 /**
@@ -114,6 +115,36 @@ export function ProgressView() {
   const { settings, loadSettings } = useSettingsStore();
   const [activeTasks, setActiveTasks] = useState<taskModels.Task[]>([]);
   const [completedTasks, setCompletedTasks] = useState<taskModels.Task[]>([]);
+  const activeTasksRef = useRef<taskModels.Task[]>([]);
+  const completedTasksRef = useRef<taskModels.Task[]>([]);
+  const autoCloseTimerRef = useRef<number | null>(null);
+
+  const updateActiveTasks = useCallback(
+    (updater: (prev: taskModels.Task[]) => taskModels.Task[]): taskModels.Task[] => {
+      const next = updater(activeTasksRef.current);
+      activeTasksRef.current = next;
+      setActiveTasks(next);
+      return next;
+    },
+    [],
+  );
+
+  const updateCompletedTasks = useCallback(
+    (updater: (prev: taskModels.Task[]) => taskModels.Task[]): taskModels.Task[] => {
+      const next = updater(completedTasksRef.current);
+      completedTasksRef.current = next;
+      setCompletedTasks(next);
+      return next;
+    },
+    [],
+  );
+
+  const clearPendingAutoClose = useCallback(() => {
+    if (autoCloseTimerRef.current !== null) {
+      window.clearTimeout(autoCloseTimerRef.current);
+      autoCloseTimerRef.current = null;
+    }
+  }, []);
   const [focusedTaskId, setFocusedTaskId] = useState<string | null>(() => {
     const params = new URLSearchParams(window.location.search);
     return params.get('focus');
@@ -194,7 +225,7 @@ export function ProgressView() {
 
         // Active tasks: all non-completed tasks
         const active = valid.filter((t) => t.status !== taskModels.Status.StatusCompleted);
-        setActiveTasks(sortActiveTasks(active));
+        updateActiveTasks(() => sortActiveTasks(active));
 
         // Completed tasks: only if explicitly focused on startup via URL param
         const initialFocus = new URLSearchParams(window.location.search).get('focus');
@@ -205,7 +236,7 @@ export function ProgressView() {
           );
           if (focused) {
             hasFocused = true;
-            setCompletedTasks([focused]);
+            updateCompletedTasks(() => [focused]);
           }
         }
 
@@ -227,25 +258,35 @@ export function ProgressView() {
         const keepCompletedInfo =
           updated.progressDisplay?.keepCompletedInfo ?? globalKeepCompletedInfo;
         // Transition from active to completed
-        setActiveTasks((prev) => {
-          const next = prev.filter((t) => t.id !== updated.id);
-          // If keepCompletedInfo is disabled and all active downloads have finished, auto-close window
-          if (!keepCompletedInfo && next.length === 0) {
-            setTimeout(() => {
-              setCompletedTasks([]);
-              void HideProgressWindow();
-            }, 350);
-          }
-          return next;
-        });
+        const nextActive = updateActiveTasks((prev) => prev.filter((t) => t.id !== updated.id));
+        const nextCompleted = keepCompletedInfo
+          ? updateCompletedTasks((prev) => [updated, ...prev.filter((t) => t.id !== updated.id)])
+          : completedTasksRef.current;
 
-        if (keepCompletedInfo) {
-          setCompletedTasks((prev) => [updated, ...prev.filter((t) => t.id !== updated.id)]);
+        // If keepCompletedInfo is disabled and no in-progress downloads remain, auto-close window
+        if (
+          !keepCompletedInfo &&
+          nextCompleted.length === 0 &&
+          !nextActive.some(isInProgressTask)
+        ) {
+          clearPendingAutoClose();
+          autoCloseTimerRef.current = window.setTimeout(() => {
+            autoCloseTimerRef.current = null;
+            if (
+              completedTasksRef.current.length === 0 &&
+              !activeTasksRef.current.some(isInProgressTask)
+            ) {
+              void HideProgressWindow();
+            }
+          }, 350);
         }
       } else {
+        if (isInProgressTask(updated)) {
+          clearPendingAutoClose();
+        }
         // Active status update: remove from completedTasks if present, update activeTasks
-        setCompletedTasks((prev) => prev.filter((t) => t.id !== updated.id));
-        setActiveTasks((prev) => {
+        updateCompletedTasks((prev) => prev.filter((t) => t.id !== updated.id));
+        updateActiveTasks((prev) => {
           const idx = prev.findIndex((t) => t.id === updated.id);
           let next: taskModels.Task[];
           if (idx !== -1) {
@@ -270,17 +311,20 @@ export function ProgressView() {
 
           if (target.status === taskModels.Status.StatusCompleted) {
             // Manual view of completed task: append to completedTasks AND remove from activeTasks
-            setActiveTasks((prev) => prev.filter((t) => t.id !== id));
-            setCompletedTasks((prev) => {
+            updateActiveTasks((prev) => prev.filter((t) => t.id !== id));
+            updateCompletedTasks((prev) => {
               if (prev.some((t) => t.id === id)) {
                 return prev;
               }
               return [target, ...prev];
             });
           } else {
+            if (isInProgressTask(target)) {
+              clearPendingAutoClose();
+            }
             // Active task: append to activeTasks AND remove from completedTasks
-            setCompletedTasks((prev) => prev.filter((t) => t.id !== id));
-            setActiveTasks((prev) => {
+            updateCompletedTasks((prev) => prev.filter((t) => t.id !== id));
+            updateActiveTasks((prev) => {
               if (prev.some((t) => t.id === id)) {
                 return prev;
               }
@@ -309,39 +353,47 @@ export function ProgressView() {
 
     // Clear manually viewed tasks on window close or new download initiation
     const unlistenClear = Events.On(Event.ProgressClearViewed, () => {
-      setCompletedTasks([]);
+      updateCompletedTasks(() => []);
     });
 
     // Listen for task deletion to keep progress window clean
     const unlistenDeleted = Events.On(Event.TaskDeleted, (ev: unknown) => {
       const deletedId = unwrapEventData<string>(ev);
       if (!deletedId) return;
-      setActiveTasks((prev) => prev.filter((t) => t.id !== deletedId));
-      setCompletedTasks((prev) => prev.filter((t) => t.id !== deletedId));
+      updateActiveTasks((prev) => prev.filter((t) => t.id !== deletedId));
+      updateCompletedTasks((prev) => prev.filter((t) => t.id !== deletedId));
     });
 
     return () => {
       ignore = true;
+      clearPendingAutoClose();
       unlistenTask();
       unlistenFocus();
       unlistenFocusTask();
       unlistenClear();
       unlistenDeleted();
     };
-  }, [loadSettings, globalKeepCompletedInfo]);
+  }, [
+    loadSettings,
+    globalKeepCompletedInfo,
+    updateActiveTasks,
+    updateCompletedTasks,
+    clearPendingAutoClose,
+  ]);
+
+  const removeCompletedAndMaybeHide = (id: string) => {
+    const nextCompleted = updateCompletedTasks((prev) => prev.filter((item) => item.id !== id));
+    if (nextCompleted.length === 0 && !activeTasksRef.current.some(isInProgressTask)) {
+      void HideProgressWindow();
+    }
+  };
 
   const handleOpenFile = async (t: taskModels.Task) => {
     const fullPath = `${t.directory}/${t.filename}`.replace(/\\/g, '/');
     try {
       await OpenFile(fullPath);
       if (autoRemoveCompletedOnOpen) {
-        setCompletedTasks((prev) => {
-          const next = prev.filter((item) => item.id !== t.id);
-          if (next.length === 0 && activeTasks.length === 0) {
-            void HideProgressWindow();
-          }
-          return next;
-        });
+        removeCompletedAndMaybeHide(t.id);
       }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -353,13 +405,7 @@ export function ProgressView() {
     try {
       await OpenFolder(t.directory);
       if (autoRemoveCompletedOnOpen) {
-        setCompletedTasks((prev) => {
-          const next = prev.filter((item) => item.id !== t.id);
-          if (next.length === 0 && activeTasks.length === 0) {
-            void HideProgressWindow();
-          }
-          return next;
-        });
+        removeCompletedAndMaybeHide(t.id);
       }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -368,18 +414,12 @@ export function ProgressView() {
   };
 
   const handleDismissCompleted = (id: string) => {
-    setCompletedTasks((prev) => {
-      const next = prev.filter((t) => t.id !== id);
-      if (next.length === 0 && activeTasks.length === 0) {
-        void HideProgressWindow();
-      }
-      return next;
-    });
+    removeCompletedAndMaybeHide(id);
   };
 
   const handleClearAllCompleted = () => {
-    setCompletedTasks([]);
-    if (activeTasks.length === 0) {
+    updateCompletedTasks(() => []);
+    if (!activeTasksRef.current.some(isInProgressTask)) {
       void HideProgressWindow();
     }
   };
@@ -422,8 +462,8 @@ export function ProgressView() {
   const performDeleteTask = async (targetId: string, deleteDiskFile: boolean) => {
     try {
       await DeleteTask(targetId, deleteDiskFile);
-      setActiveTasks((prev) => prev.filter((t) => t.id !== targetId));
-      setCompletedTasks((prev) => prev.filter((t) => t.id !== targetId));
+      updateActiveTasks((prev) => prev.filter((t) => t.id !== targetId));
+      updateCompletedTasks((prev) => prev.filter((t) => t.id !== targetId));
       showToast('任务已删除', 'success');
     } catch (err) {
       console.error('Failed to delete task in progress window:', err);
@@ -504,7 +544,7 @@ export function ProgressView() {
           <button
             type="button"
             onClick={() => {
-              setCompletedTasks([]);
+              updateCompletedTasks(() => []);
               void HideProgressWindow();
             }}
             title="关闭窗口 (后台继续下载)"
