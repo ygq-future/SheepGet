@@ -87,6 +87,20 @@ func cloneProbeResult(p *ProbeResult) *ProbeResult {
 	}
 	cp := *p
 	cp.DuplicateTask = nil
+	if p.HLS != nil {
+		hlsCopy := *p.HLS
+		if len(p.HLS.Variants) > 0 {
+			hlsCopy.Variants = append([]hls.Variant(nil), p.HLS.Variants...)
+		}
+		if len(p.HLS.Options) > 0 {
+			hlsCopy.Options = append([]hls.VariantOption(nil), p.HLS.Options...)
+		}
+		if p.HLS.Media != nil {
+			mediaCopy := *p.HLS.Media
+			hlsCopy.Media = &mediaCopy
+		}
+		cp.HLS = &hlsCopy
+	}
 	return &cp
 }
 
@@ -192,7 +206,8 @@ type Manager struct {
 	probeFlight  map[string]*probeFlightCall
 	// bundleMu 串行化同一进程内的成员登记与闭合：Agent 可能并发发送多个成员，
 	// 两个请求同时读到旧列表会丢掉其中一个。它不保护任务对象本身，只保护登记这段读改写。
-	bundleMu sync.Mutex
+	bundleMu      sync.Mutex
+	bundleTaskIDs map[string]string // zipID -> taskID，受 bundleMu 保护
 }
 
 // SetLogger 设定任务日志出口，并同步给底层的传输器——两者的日志出口永远是同一个。
@@ -268,14 +283,6 @@ func (m *Manager) SetSpeedLimit(limitKB int) {
 	}
 }
 
-// SpeedLimitKB 返回当前速率限制 (KB/s)。
-func (m *Manager) SpeedLimitKB() int {
-	if m.limiter != nil {
-		return m.limiter.LimitKB()
-	}
-	return 0
-}
-
 // notify 广播一次任务变化。
 //
 // 交给监听者的一律是自有副本：事件载荷会被另一条 goroutine 序列化（Wails 的 mailbox 派发），
@@ -292,17 +299,29 @@ func (m *Manager) notifyPayload(payload *task.Task) {
 	if payload == nil {
 		return
 	}
-	for _, l := range m.listeners {
+	m.mu.Lock()
+	listeners := append([]TaskListener(nil), m.listeners...)
+	m.mu.Unlock()
+	for _, l := range listeners {
 		l.OnTaskUpdated(payload)
 	}
 }
 
 func (m *Manager) notifyDelete(taskID string) {
-	for _, l := range m.listeners {
+	m.mu.Lock()
+	listeners := append([]TaskListener(nil), m.listeners...)
+	m.mu.Unlock()
+	for _, l := range listeners {
 		if dl, ok := l.(TaskDeleteListener); ok {
 			dl.OnTaskDeleted(taskID)
 		}
 	}
+}
+
+// WaitTaskIdle blocks until the transfer goroutine for taskID has fully stopped,
+// ensuring open file handles are settled before the caller deletes or moves task files.
+func (m *Manager) WaitTaskIdle(taskID string, timeout time.Duration) {
+	m.waitTaskIdle(taskID, timeout)
 }
 
 // waitTaskIdle blocks until the transfer goroutine for taskID has fully stopped, so its
@@ -413,7 +432,7 @@ func (m *Manager) probeResource(ctx context.Context, urlStr string, creds creden
 			probe.Filename = HLSOutputName(urlStr, probe.Filename)
 			call.result = probe
 			call.err = hlsErr
-			return probe, hlsErr
+			return cloneProbeResult(probe), hlsErr
 		}
 		probe.HLS = hlsProbe
 		if hlsProbe.DirectTransfer {
@@ -431,7 +450,7 @@ func (m *Manager) probeResource(ctx context.Context, urlStr string, creds creden
 			if resolveErr != nil {
 				call.result = probe
 				call.err = resolveErr
-				return probe, resolveErr
+				return cloneProbeResult(probe), resolveErr
 			}
 			ApplyHLSSelection(probe, src)
 		}
@@ -460,7 +479,7 @@ func (m *Manager) probeResource(ctx context.Context, urlStr string, creds creden
 
 	call.result = probe
 	call.err = err
-	return probe, err
+	return cloneProbeResult(probe), err
 }
 
 // ProbeMediaDuration 读远端媒体的时长（秒），供文件信息窗口在下载前展示。
@@ -528,51 +547,7 @@ func (m *Manager) ResolveDuplicate(ctx context.Context, req DuplicateRequest) (*
 			_ = m.Delete(ctx, taskID)
 		}
 		m.cleanStaleDuplicateRecords(ctx, taskID, t.URL, dir, filename)
-
-		totalBytes := t.TotalBytes
-		media := t.Media
-		if probe != nil {
-			if probe.TotalBytes > 0 {
-				totalBytes = probe.TotalBytes
-			}
-			if probe.HLS != nil && probe.HLS.Media != nil {
-				media = probe.HLS.Media
-				filename = HLSOutputName(t.URL, filename)
-			}
-		}
-		targetCatID := categoryID
-		if targetCatID == "" {
-			targetCatID = t.CategoryID
-		}
-
-		newTask := &task.Task{
-			ID:              nextTaskID(),
-			URL:             t.URL,
-			FinalURL:        finalURLFrom(t.FinalURL, probe),
-			PageURL:         t.PageURL,
-			CategoryID:      targetCatID,
-			Filename:        filename,
-			Directory:       dir,
-			TempDir:         m.getTempDir(),
-			TotalBytes:      totalBytes,
-			Downloaded:      0,
-			Status:          task.StatusQueued,
-			MaxConcurrency:  maxConn,
-			Resumable:       t.Resumable,
-			ETag:            t.ETag,
-			LastModified:    t.LastModified,
-			CreatedAt:       time.Now(),
-			UpdatedAt:       time.Now(),
-			RequestHeaders:  t.RequestHeaders.Clone(),
-			Media:           media,
-			ProgressDisplay: req.ProgressDisplay,
-		}
-		if err := m.store.Save(ctx, newTask); err != nil {
-			return nil, err
-		}
-		m.notify(newTask)
-		m.schedule()
-		return newTask, nil
+		return m.spawnDuplicateTask(ctx, t, dir, filename, maxConn, categoryID, probe, req.ProgressDisplay)
 	case duplicate.ActionCopy:
 		if filename == "" {
 			filename = t.Filename
@@ -586,51 +561,7 @@ func (m *Manager) ResolveDuplicate(ctx context.Context, req DuplicateRequest) (*
 		if maxConn <= 0 {
 			maxConn = t.MaxConcurrency
 		}
-
-		totalBytes := t.TotalBytes
-		media := t.Media
-		if probe != nil {
-			if probe.TotalBytes > 0 {
-				totalBytes = probe.TotalBytes
-			}
-			if probe.HLS != nil && probe.HLS.Media != nil {
-				media = probe.HLS.Media
-				filename = HLSOutputName(t.URL, filename)
-			}
-		}
-		targetCatID := categoryID
-		if targetCatID == "" {
-			targetCatID = t.CategoryID
-		}
-
-		newTask := &task.Task{
-			ID:              nextTaskID(),
-			URL:             t.URL,
-			FinalURL:        finalURLFrom(t.FinalURL, probe),
-			PageURL:         t.PageURL,
-			CategoryID:      targetCatID,
-			Filename:        filename,
-			Directory:       dir,
-			TempDir:         m.getTempDir(),
-			TotalBytes:      totalBytes,
-			Downloaded:      0,
-			Status:          task.StatusQueued,
-			MaxConcurrency:  maxConn,
-			Resumable:       t.Resumable,
-			ETag:            t.ETag,
-			LastModified:    t.LastModified,
-			CreatedAt:       time.Now(),
-			UpdatedAt:       time.Now(),
-			RequestHeaders:  t.RequestHeaders.Clone(),
-			Media:           media,
-			ProgressDisplay: req.ProgressDisplay,
-		}
-		if err := m.store.Save(ctx, newTask); err != nil {
-			return nil, err
-		}
-		m.notify(newTask)
-		m.schedule()
-		return newTask, nil
+		return m.spawnDuplicateTask(ctx, t, dir, filename, maxConn, categoryID, probe, req.ProgressDisplay)
 
 	case duplicate.ActionShowCompleted:
 		return t, nil
@@ -638,6 +569,54 @@ func (m *Manager) ResolveDuplicate(ctx context.Context, req DuplicateRequest) (*
 	default:
 		return nil, fmt.Errorf("unknown duplicate strategy: %s", req.Action)
 	}
+}
+
+func (m *Manager) spawnDuplicateTask(ctx context.Context, t *task.Task, dir, filename string, maxConn int, categoryID string, probe *ProbeResult, progressDisplay *task.ProgressDisplay) (*task.Task, error) {
+	totalBytes := t.TotalBytes
+	mediaSrc := t.Media
+	if probe != nil {
+		if probe.TotalBytes > 0 {
+			totalBytes = probe.TotalBytes
+		}
+		if probe.HLS != nil && probe.HLS.Media != nil {
+			mediaSrc = probe.HLS.Media
+			filename = HLSOutputName(t.URL, filename)
+		}
+	}
+	targetCatID := categoryID
+	if targetCatID == "" {
+		targetCatID = t.CategoryID
+	}
+
+	now := time.Now()
+	newTask := &task.Task{
+		ID:              nextTaskID(),
+		URL:             t.URL,
+		FinalURL:        finalURLFrom(t.FinalURL, probe),
+		PageURL:         t.PageURL,
+		CategoryID:      targetCatID,
+		Filename:        filename,
+		Directory:       dir,
+		TempDir:         m.getTempDir(),
+		TotalBytes:      totalBytes,
+		Downloaded:      0,
+		Status:          task.StatusQueued,
+		MaxConcurrency:  maxConn,
+		Resumable:       t.Resumable,
+		ETag:            t.ETag,
+		LastModified:    t.LastModified,
+		CreatedAt:       now,
+		UpdatedAt:       now,
+		RequestHeaders:  t.RequestHeaders.Clone(),
+		Media:           mediaSrc,
+		ProgressDisplay: progressDisplay,
+	}
+	if err := m.store.Save(ctx, newTask); err != nil {
+		return nil, err
+	}
+	m.notify(newTask)
+	m.schedule()
+	return newTask, nil
 }
 
 // cleanStaleDuplicateRecords 清理同一 URL 的失效残留记录：既包括会落在同一目标位置的记录，
@@ -652,7 +631,7 @@ func (m *Manager) cleanStaleDuplicateRecords(ctx context.Context, excludeID, url
 		if et.ID == excludeID || et.URL != url {
 			continue
 		}
-		if et.Status == task.StatusDownloading || et.Status == task.StatusQueued || et.Status == task.StatusProcessing || et.Status == task.StatusCollecting {
+		if isTaskActive(et) {
 			continue
 		}
 		isSameDest := SamePath(et.Directory, dir) && SameFilename(et.Filename, filename)
@@ -773,7 +752,7 @@ func (m *Manager) CleanMissingNumberedCopies(ctx context.Context, urlStr, dir, f
 			continue
 		}
 		// Do not delete active downloading/queued/processing tasks
-		if t.Status == task.StatusDownloading || t.Status == task.StatusQueued || t.Status == task.StatusProcessing || t.Status == task.StatusCollecting {
+		if isTaskActive(t) {
 			continue
 		}
 		// Check if file exists on disk
@@ -875,14 +854,15 @@ func (m *Manager) ConfirmPreDownload(ctx context.Context, req ConfirmRequest) (*
 				}
 			}
 		} else {
-			// Stop the transfer and wait for its file handles to close before moving partial data.
+			// Stop the transfer or processing run and wait for file handles to close before moving partial data.
 			m.mu.Lock()
-			cancel, wasActive := m.activeTasks[taskID]
-			if wasActive {
-				delete(m.activeTasks, taskID)
+			cancel, wasRunning := m.executingTasks[taskID]
+			if cancel == nil {
+				cancel, wasRunning = m.activeTasks[taskID]
 			}
+			delete(m.activeTasks, taskID)
 			m.mu.Unlock()
-			if wasActive {
+			if wasRunning && cancel != nil {
 				cancel()
 			}
 			m.waitTaskIdle(taskID, 5*time.Second)
@@ -904,6 +884,20 @@ func (m *Manager) ConfirmPreDownload(ctx context.Context, req ConfirmRequest) (*
 						_ = os.Remove(oldPart)
 						t.Chunks = nil
 						t.Downloaded = 0
+					}
+				}
+				if t.IsHLS() || t.IsPairedMedia() {
+					oldSegDir := segmentDirFor(oldPart)
+					newSegDir := segmentDirFor(newPart)
+					if oldSegDir != newSegDir {
+						if _, err := os.Stat(oldSegDir); err == nil {
+							if err := os.Rename(oldSegDir, newSegDir); err != nil {
+								_ = os.RemoveAll(oldSegDir)
+								t.Downloaded = 0
+								t.SegmentsDone = 0
+								t.SegmentProgress = nil
+							}
+						}
 					}
 				}
 			}
@@ -1366,7 +1360,7 @@ func (m *Manager) Resume(ctx context.Context, id string) error {
 		return err
 	}
 
-	if t.Status == task.StatusCompleted || t.Status == task.StatusDownloading {
+	if t.Status == task.StatusCompleted || t.Status == task.StatusDownloading || t.Status == task.StatusProcessing || t.Status == task.StatusQueued {
 		return nil
 	}
 	// 收集中的批次没有传输可继续；它要么等 Agent 闭合，要么由用户手动打包。
@@ -1488,7 +1482,9 @@ func (m *Manager) Delete(ctx context.Context, id string) error {
 
 	// zip 聚合的暂存目录是内部数据：无论用户是否勾选「删除磁盘文件」都要清掉。
 	// 先等这次运行真正退出，避免迟到的成员写入把刚删掉的目录重新建出来。
+	var bundleZipID string
 	if t, err := m.store.Get(ctx, id); err == nil && t.IsBundle() {
+		bundleZipID = t.Bundle.ZipID
 		m.waitTaskIdle(id, 2*time.Second)
 		m.removeBundleStaging(t)
 	}
@@ -1513,7 +1509,74 @@ func (m *Manager) Delete(ctx context.Context, id string) error {
 		}
 		return err
 	}
+	if bundleZipID != "" {
+		m.bundleMu.Lock()
+		if m.bundleTaskIDs != nil && m.bundleTaskIDs[bundleZipID] == id {
+			delete(m.bundleTaskIDs, bundleZipID)
+		}
+		m.bundleMu.Unlock()
+	}
 	m.notifyDelete(id)
+	return nil
+}
+
+// DeleteMany 批量删除任务并只触发一次任务库持久化，同时正确清理运行中句柄与 zip 暂存目录。
+func (m *Manager) DeleteMany(ctx context.Context, ids []string) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	var bundleZipIDs []struct {
+		zipID  string
+		taskID string
+	}
+	for _, id := range ids {
+		_ = m.Pause(ctx, id)
+		if t, err := m.store.Get(ctx, id); err == nil && t.IsBundle() {
+			bundleZipIDs = append(bundleZipIDs, struct {
+				zipID  string
+				taskID string
+			}{zipID: t.Bundle.ZipID, taskID: id})
+			m.waitTaskIdle(id, 2*time.Second)
+			m.removeBundleStaging(t)
+		}
+	}
+
+	var marked []string
+	m.mu.Lock()
+	for _, id := range ids {
+		if _, executing := m.executingTasks[id]; executing {
+			if _, exists := m.deletedTasks[id]; !exists {
+				m.deletedTasks[id] = struct{}{}
+				marked = append(marked, id)
+			}
+		}
+	}
+	m.mu.Unlock()
+
+	if err := m.store.DeleteMany(ctx, ids); err != nil {
+		if len(marked) > 0 {
+			m.mu.Lock()
+			for _, id := range marked {
+				delete(m.deletedTasks, id)
+			}
+			m.mu.Unlock()
+		}
+		return err
+	}
+	if len(bundleZipIDs) > 0 {
+		m.bundleMu.Lock()
+		if m.bundleTaskIDs != nil {
+			for _, item := range bundleZipIDs {
+				if m.bundleTaskIDs[item.zipID] == item.taskID {
+					delete(m.bundleTaskIDs, item.zipID)
+				}
+			}
+		}
+		m.bundleMu.Unlock()
+	}
+	for _, id := range ids {
+		m.notifyDelete(id)
+	}
 	return nil
 }
 

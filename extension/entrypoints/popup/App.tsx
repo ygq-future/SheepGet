@@ -16,6 +16,10 @@ function requestStatus(force: boolean): Promise<DesktopStatus | null> {
     chrome.runtime.sendMessage(
       { type: force ? 'RECONNECT' : 'GET_STATUS' },
       (res?: DesktopStatus) => {
+        if (chrome.runtime.lastError) {
+          resolve(null);
+          return;
+        }
         resolve(res ?? null);
       },
     );
@@ -44,6 +48,8 @@ export default function App() {
   const [probeInfo, setProbeInfo] = useState<Record<string, MediaProbeInfo>>({});
   /** 已经发起过探测的资源：探测失败也不重试，避免面板开着时反复打桌面端。 */
   const probedRef = useRef<Set<string>>(new Set());
+  /** 已经请求过 HLS 清晰度列表的资源：防止单清晰度清单或并发解析触发重复 RPC 风暴。 */
+  const variantsRequestedRef = useRef<Set<string>>(new Set());
 
   const [copyFeedback, setCopyFeedback] = useState<Record<string, string | null>>({});
   const [editingPort, setEditingPort] = useState(false);
@@ -139,6 +145,11 @@ export default function App() {
         filename: res.filename,
       },
       (resp?: HandoverResponse) => {
+        if (chrome.runtime.lastError) {
+          setHandoverStates((prev) => ({ ...prev, [res.id]: 'failed' }));
+          setErrorMessage('后台扩展连接已重置，请重试');
+          return;
+        }
         if (resp?.accepted) {
           setHandoverStates((prev) => ({ ...prev, [res.id]: 'success' }));
           setTimeout(() => {
@@ -184,6 +195,7 @@ export default function App() {
           pageUrl: res.pageUrl,
         },
         (info: MediaProbeInfo | undefined) => {
+          if (chrome.runtime.lastError) return;
           if (info && (info.durationSeconds || info.totalBytes || info.variants)) {
             setProbeInfo((prev) => ({ ...prev, [res.id]: info }));
           }
@@ -194,27 +206,28 @@ export default function App() {
   useEffect(() => {
     if (!online) return;
     for (const res of resources) {
-      if (res.isHls && !hlsVariants[res.id]) {
-        chrome.runtime.sendMessage(
-          { type: 'GET_HLS_VARIANTS', url: res.url, pageUrl: res.pageUrl },
-          (resp: { variants?: HLSVariantOption[] } | undefined) => {
-            const rawVariants = resp?.variants || [];
-            if (rawVariants.length > 0) {
-              const variants = [...rawVariants].sort(
-                (a, b) => (b.bandwidth || 0) - (a.bandwidth || 0),
-              );
-              setHlsVariants((prev) => ({ ...prev, [res.id]: variants }));
-              setSelectedVariants((prev) => {
-                if (prev[res.id]) return prev;
-                const first = variants[0];
-                return first ? { ...prev, [res.id]: first.uri } : prev;
-              });
-            }
-          },
-        );
-      }
+      if (!res.isHls || variantsRequestedRef.current.has(res.id)) continue;
+      variantsRequestedRef.current.add(res.id);
+      chrome.runtime.sendMessage(
+        { type: 'GET_HLS_VARIANTS', url: res.url, pageUrl: res.pageUrl },
+        (resp: { variants?: HLSVariantOption[] } | undefined) => {
+          if (chrome.runtime.lastError) return;
+          const rawVariants = resp?.variants || [];
+          if (rawVariants.length > 0) {
+            const variants = [...rawVariants].sort(
+              (a, b) => (b.bandwidth || 0) - (a.bandwidth || 0),
+            );
+            setHlsVariants((prev) => ({ ...prev, [res.id]: variants }));
+            setSelectedVariants((prev) => {
+              if (prev[res.id]) return prev;
+              const first = variants[0];
+              return first ? { ...prev, [res.id]: first.uri } : prev;
+            });
+          }
+        },
+      );
     }
-  }, [online, resources, hlsVariants]);
+  }, [online, resources]);
 
   /**
    * 连接状态一律问后台，不问本地存下来的会话：存着会话不代表连得上
@@ -246,7 +259,7 @@ export default function App() {
         chrome.runtime.sendMessage(
           { type: 'GET_TAB_MEDIA', tabId: currentTab.id },
           (response: MediaResource[] | undefined) => {
-            if (response && Array.isArray(response)) {
+            if (!chrome.runtime.lastError && response && Array.isArray(response)) {
               setResources(response);
             }
             setLoading(false);

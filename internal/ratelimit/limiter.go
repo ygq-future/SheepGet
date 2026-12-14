@@ -5,14 +5,15 @@ import (
 	"context"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 // Limiter 提供基于令牌桶的全局带宽速率限制。
 // 线程安全，支持并发读取与动态调整速率。
 type Limiter struct {
+	limitKB     atomic.Int64 // 无锁快路径：不限速时 Read 直接透传，免全局互斥争用
 	mu          sync.Mutex
-	limitKB     int
 	bytesPerSec float64
 	burst       float64
 	tokens      float64
@@ -37,7 +38,7 @@ func (l *Limiter) SetLimit(limitKB int) {
 	if limitKB < 0 {
 		limitKB = 0
 	}
-	l.limitKB = limitKB
+	l.limitKB.Store(int64(limitKB))
 	if limitKB > 0 {
 		l.bytesPerSec = float64(limitKB) * 1024
 		// 桶容量基准为 1 秒的配额，物理底线 64KB，物理上限 1MB
@@ -61,13 +62,11 @@ func (l *Limiter) SetLimit(limitKB int) {
 
 // LimitKB 返回当前限制速率 (KB/s)。
 func (l *Limiter) LimitKB() int {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.limitKB
+	return int(l.limitKB.Load())
 }
 
 func (l *Limiter) advanceLocked(now time.Time) {
-	if l.limitKB <= 0 {
+	if l.limitKB.Load() <= 0 {
 		l.tokens = 0
 		l.lastTime = now
 		return
@@ -90,15 +89,13 @@ func (l *Limiter) advanceLocked(now time.Time) {
 // ChunkSize 根据当前速率计算推荐的单次读取切片大小，
 // 以平滑吞吐并避免单次读取耗费过长等待时间。
 func (l *Limiter) ChunkSize(bufLen int) int {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	if l.limitKB <= 0 || bufLen <= 0 {
+	limit := l.limitKB.Load()
+	if limit <= 0 || bufLen <= 0 {
 		return bufLen
 	}
 
 	// 目标单次读取耗时约 50ms
-	target := int(l.bytesPerSec * 0.05)
+	target := int(float64(limit) * 1024 * 0.05)
 	if target < 1024 {
 		target = 1024
 	} else if target > 32*1024 {
@@ -113,12 +110,12 @@ func (l *Limiter) ChunkSize(bufLen int) int {
 // Wait 为刚刚读取的 n 个字节等待消费配额。
 // 若未开启限速或 n <= 0 则立即返回。
 func (l *Limiter) Wait(ctx context.Context, n int) error {
-	if n <= 0 {
+	if n <= 0 || l.limitKB.Load() <= 0 {
 		return nil
 	}
 
 	l.mu.Lock()
-	if l.limitKB <= 0 {
+	if l.limitKB.Load() <= 0 {
 		l.mu.Unlock()
 		return nil
 	}

@@ -76,17 +76,18 @@ export class DesktopClient {
   }
 
   async ping(timeoutMs = 1500): Promise<boolean> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), timeoutMs);
       const res = await fetch(`${this.origin}${Paths.Ping}`, {
         headers: this.headers,
         signal: controller.signal,
       });
-      clearTimeout(timer);
       return res.ok;
     } catch {
       return false;
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -94,10 +95,9 @@ export class DesktopClient {
     currentVersion?: number,
     timeoutMs = 2000,
   ): Promise<TakeoverConfigSync | null> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), timeoutMs);
-
       // Lightweight HEAD check first if currentVersion is provided
       if (currentVersion !== undefined && currentVersion > 0) {
         const headRes = await fetch(`${this.origin}${Paths.TakeoverConfig}`, {
@@ -107,7 +107,6 @@ export class DesktopClient {
         });
         const serverVersion = headRes.headers.get(HeaderNames.ConfigVersion);
         if (serverVersion && parseInt(serverVersion, 10) === currentVersion) {
-          clearTimeout(timer);
           return null; // Version is unchanged
         }
       }
@@ -117,7 +116,6 @@ export class DesktopClient {
         headers: this.headers,
         signal: controller.signal,
       });
-      clearTimeout(timer);
 
       if (!res.ok) return null;
       return (await res.json()) as TakeoverConfigSync;
@@ -127,6 +125,8 @@ export class DesktopClient {
         err instanceof Error ? err.message : String(err),
       );
       return null;
+    } finally {
+      clearTimeout(timer);
     }
   }
 

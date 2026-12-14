@@ -366,12 +366,10 @@ func (a *App) ShowProgressWindow(taskID string) {
 		return
 	}
 	// 置顶开关是运行期状态，创建时也要跟着当前值走。
-	win.SetAlwaysOnTop(a.progressAlwaysOnTop)
+	win.SetAlwaysOnTop(a.progressAlwaysOnTop.Load())
 	if taskID != "" {
-		a.emit(protocol.EventProgressFocusCompleted, taskID)
 		a.emit(protocol.EventProgressFocusTask, taskID)
 	}
-	win.Raise()
 }
 
 // MinimiseFileInfoWindow minimises the file info window.
@@ -417,16 +415,17 @@ func (a *App) HideProgressWindow() {
 
 // ToggleProgressWindowAlwaysOnTop toggles whether the progress window is always on top.
 func (a *App) ToggleProgressWindowAlwaysOnTop() bool {
-	a.progressAlwaysOnTop = !a.progressAlwaysOnTop
+	next := !a.progressAlwaysOnTop.Load()
+	a.progressAlwaysOnTop.Store(next)
 	if win, ok := a.windows.Find(winNameProgress); ok {
-		win.SetAlwaysOnTop(a.progressAlwaysOnTop)
+		win.SetAlwaysOnTop(next)
 	}
-	return a.progressAlwaysOnTop
+	return next
 }
 
 // IsProgressWindowAlwaysOnTop reports whether the progress window is set to always on top.
 func (a *App) IsProgressWindowAlwaysOnTop() bool {
-	return a.progressAlwaysOnTop
+	return a.progressAlwaysOnTop.Load()
 }
 
 // emit 把事件推给前端；宿主还没就绪时什么也不做（与各处原本的判空一致）。

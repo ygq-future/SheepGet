@@ -8,7 +8,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
+
+	"sheep-get/internal/atomicfile"
 )
 
 // ProgressFunc receives real-time progress updates during download.
@@ -16,6 +19,7 @@ type ProgressFunc func(progress DownloadProgress)
 
 // Downloader handles downloading update packages with multi-proxy fallback resilience.
 type Downloader struct {
+	mu         sync.RWMutex
 	httpClient *http.Client
 	proxyChain []string
 	activeNode string
@@ -35,35 +39,16 @@ func NewDownloader(client *http.Client) *Downloader {
 
 // SetProxyChain updates the candidate proxy chain for downloads.
 func (d *Downloader) SetProxyChain(chain ...string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	d.proxyChain = append([]string(nil), chain...)
 }
 
 // SetActiveNode sets the preferred proxy node (e.g. from a successful update check).
 func (d *Downloader) SetActiveNode(node string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	d.activeNode = node
-}
-
-func (d *Downloader) clientForNode(node string) (*http.Client, error) {
-	var transport *http.Transport
-	var err error
-
-	switch strings.ToLower(node) {
-	case "direct", "":
-		transport, err = createTransport("direct", "")
-	case "system":
-		transport, err = createTransport("system", "")
-	default:
-		transport, err = createTransport("custom", node)
-	}
-
-	if err != nil {
-		return nil, err
-	}
-
-	return &http.Client{
-		Transport: transport,
-		Timeout:   0,
-	}, nil
 }
 
 // Download downloads a file from downloadURL to targetPath, invoking progressFn periodically.
@@ -73,7 +58,8 @@ func (d *Downloader) Download(ctx context.Context, downloadURL, targetPath strin
 		return fmt.Errorf("failed to create destination directory: %w", err)
 	}
 
-	// Determine ordered list of client attempts
+	// Determine ordered list of client attempts under lock
+	d.mu.RLock()
 	var candidates []string
 	if d.activeNode != "" {
 		candidates = append(candidates, d.activeNode)
@@ -83,30 +69,33 @@ func (d *Downloader) Download(ctx context.Context, downloadURL, targetPath strin
 			candidates = append(candidates, node)
 		}
 	}
+	fallbackClient := d.httpClient
+	d.mu.RUnlock()
 
 	// Fallback to single client if no proxyChain is configured
 	if len(candidates) == 0 {
-		return d.downloadWithClient(ctx, d.httpClient, downloadURL, targetPath, progressFn)
+		return d.downloadWithClient(ctx, fallbackClient, downloadURL, targetPath, progressFn)
 	}
 
-	var errors []string
+	var errs []string
 	for _, node := range candidates {
-		client, err := d.clientForNode(node)
+		client, transport, err := newClientForNode(node, 0)
 		if err != nil {
-			errors = append(errors, fmt.Sprintf("[%s] client error: %v", node, err))
+			errs = append(errs, fmt.Sprintf("[%s] client error: %v", node, err))
 			continue
 		}
 
 		err = d.downloadWithClient(ctx, client, downloadURL, targetPath, progressFn)
+		transport.CloseIdleConnections()
 		if err == nil {
-			d.activeNode = node
+			d.SetActiveNode(node)
 			return nil
 		}
 
-		errors = append(errors, fmt.Sprintf("[%s] %v", node, err))
+		errs = append(errs, fmt.Sprintf("[%s] %v", node, err))
 	}
 
-	return fmt.Errorf("download failed across all proxy candidates: %s", strings.Join(errors, "; "))
+	return fmt.Errorf("download failed across all proxy candidates: %s", strings.Join(errs, "; "))
 }
 
 func (d *Downloader) downloadWithClient(ctx context.Context, client *http.Client, downloadURL, targetPath string, progressFn ProgressFunc) error {
@@ -127,17 +116,24 @@ func (d *Downloader) downloadWithClient(ctx context.Context, client *http.Client
 	}
 
 	totalSize := resp.ContentLength
-	out, err := os.Create(targetPath)
+	partPath := targetPath + ".part"
+	out, err := os.Create(partPath)
 	if err != nil {
 		return fmt.Errorf("failed to create target file: %w", err)
 	}
-	defer func() { _ = out.Close() }()
+	cleanupPart := true
+	defer func() {
+		if cleanupPart {
+			_ = out.Close()
+			_ = os.Remove(partPath)
+		}
+	}()
 
 	var downloaded int64
 	var lastBytes int64
 	lastTime := time.Now()
 
-	buf := make([]byte, 64*1024) // 64KB buffer
+	buf := make([]byte, 256*1024)
 	for {
 		select {
 		case <-ctx.Done():
@@ -188,5 +184,12 @@ func (d *Downloader) downloadWithClient(ctx context.Context, client *http.Client
 		}
 	}
 
+	if err := out.Close(); err != nil {
+		return fmt.Errorf("failed closing downloaded file: %w", err)
+	}
+	if err := atomicfile.Rename(partPath, targetPath); err != nil {
+		return fmt.Errorf("failed finalizing downloaded file: %w", err)
+	}
+	cleanupPart = false
 	return nil
 }

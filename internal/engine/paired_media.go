@@ -21,6 +21,7 @@ const (
 // pairedSink 将单路流的下载快照汇总后转发给主任务的 TransferSink，确保整个传输阶段使用
 // 视频+音频两路之和作为总大小并透传分块状态，既避免进度条反弹也完整支持多线程分块展示。
 type pairedSink struct {
+	mu           sync.Mutex
 	parent       TransferSink
 	mainTask     *task.Task
 	baseBytes    *atomic.Int64
@@ -39,6 +40,8 @@ func (s *pairedSink) PublishSnapshot(sub *task.Task) {
 		return
 	}
 	s.currentBytes.Store(sub.Downloaded)
+
+	s.mu.Lock()
 	s.mainTask.Downloaded = s.baseBytes.Load() + sub.Downloaded
 	if sub.TotalBytes > 0 && s.otherTotal > 0 {
 		total := sub.TotalBytes + s.otherTotal
@@ -47,9 +50,8 @@ func (s *pairedSink) PublishSnapshot(sub *task.Task) {
 		}
 	}
 
-	var mergedChunks []task.Chunk
 	if len(s.prefixChunks) > 0 || len(sub.Chunks) > 0 {
-		mergedChunks = make([]task.Chunk, 0, len(s.prefixChunks)+len(sub.Chunks))
+		mergedChunks := make([]task.Chunk, 0, len(s.prefixChunks)+len(sub.Chunks))
 		mergedChunks = append(mergedChunks, s.prefixChunks...)
 		indexOffset := len(s.prefixChunks)
 		for _, c := range sub.Chunks {
@@ -61,9 +63,11 @@ func (s *pairedSink) PublishSnapshot(sub *task.Task) {
 		s.mainTask.Chunks = mergedChunks
 	}
 
-	snap := *s.mainTask
+	snap := s.mainTask.Clone()
 	snap.Speed = sub.Speed
-	s.parent.PublishSnapshot(&snap)
+	s.mu.Unlock()
+
+	s.parent.PublishSnapshot(snap)
 }
 
 type pairedStreamProbe struct {
@@ -203,9 +207,28 @@ func (m *Manager) runPairedMediaProcessing(ctx context.Context, t *task.Task) er
 	audioPath := filepath.Join(segDir, pairedAudioFilename)
 	workDir := filepath.Join(segDir, "work")
 
-	return media.Process(ctx, media.Input{
+	var inputBytes int64
+	for _, p := range []string{videoPath, audioPath} {
+		if info, err := os.Stat(p); err == nil {
+			inputBytes += info.Size()
+		}
+	}
+	if inputBytes > 0 {
+		if err := checkPathsDiskSpace(segDir, t.Directory, workDir, inputBytes); err != nil {
+			return err
+		}
+	}
+
+	err := media.Process(ctx, media.Input{
 		Streams: []string{videoPath, audioPath},
 		Output:  filepath.Join(t.Directory, t.Filename),
 		WorkDir: workDir,
 	})
+	if err != nil {
+		if media.IsUnsupported(err) {
+			return fmt.Errorf("当前媒体格式暂不支持封装：%w", err)
+		}
+		return err
+	}
+	return nil
 }

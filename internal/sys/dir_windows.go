@@ -22,7 +22,10 @@ func DefaultDownloadDir() string {
 		for _, valName := range []string{"{374DE290-123F-4565-9164-39C4925E467B}", "{7D83EE9B-2244-4E70-B1F5-5393042AF1E4}"} {
 			val, _, err := key.GetStringValue(valName)
 			if err == nil && val != "" {
-				expanded := os.ExpandEnv(val)
+				expanded, expErr := registry.ExpandString(val)
+				if expErr != nil || expanded == "" {
+					expanded = os.ExpandEnv(val)
+				}
 				if info, err := os.Stat(expanded); err == nil && info.IsDir() {
 					return expanded
 				}

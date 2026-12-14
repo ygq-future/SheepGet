@@ -90,6 +90,7 @@ export default defineContentScript({
 
     const mediaBar = new MediaBarManager();
     let pageContextRunner: ReturnType<typeof createThrottledRunner> | undefined;
+    let domMediaRunner: ReturnType<typeof createThrottledRunner> | undefined;
     let titleObserver: MutationObserver | undefined;
 
     const cleanup = () => {
@@ -103,7 +104,7 @@ export default defineContentScript({
 
       try {
         domMediaObserver?.disconnect();
-        clearTimeout(domMediaTimer);
+        domMediaRunner?.cancel();
         titleObserver?.disconnect();
         pageContextRunner?.cancel();
       } catch {}
@@ -264,23 +265,76 @@ export default defineContentScript({
     );
     pageContextRunner = createThrottledRunner(reportPageContext, PAGE_CONTEXT_COALESCE_MS);
     const requestPageContext = () => pageContextRunner?.trigger();
-    if (document.readyState === 'loading') {
-      document.addEventListener('DOMContentLoaded', requestPageContext, { once: true, signal });
-    } else {
-      requestPageContext();
+    const isTopFrame = (() => {
+      try {
+        return window.self === window.top;
+      } catch {
+        return false;
+      }
+    })();
+
+    const attachTitleObserver = () => {
+      if (!isTopFrame || titleObserver || !document.head) return;
+      try {
+        titleObserver = new MutationObserver(requestPageContext);
+        titleObserver.observe(document.head, {
+          childList: true,
+          subtree: true,
+          characterData: true,
+          attributes: true,
+          attributeFilter: ['content'],
+        });
+      } catch {}
+    };
+
+    if (isTopFrame) {
+      if (document.readyState === 'loading') {
+        document.addEventListener(
+          'DOMContentLoaded',
+          () => {
+            requestPageContext();
+            attachTitleObserver();
+          },
+          { once: true, signal },
+        );
+      } else {
+        requestPageContext();
+        attachTitleObserver();
+      }
+      window.addEventListener('popstate', requestPageContext, { signal });
+      window.addEventListener('hashchange', requestPageContext, { signal });
     }
-    window.addEventListener('popstate', requestPageContext, { signal });
-    window.addEventListener('hashchange', requestPageContext, { signal });
-    try {
-      titleObserver = new MutationObserver(requestPageContext);
-      titleObserver.observe(document.head || document.documentElement, {
-        childList: true,
-        subtree: true,
-        characterData: true,
-        attributes: true,
-        attributeFilter: ['content'],
-      });
-    } catch {}
+
+    const reportedDomMediaUrls = new Set<string>();
+
+    function reportDomMedia() {
+      if (typeof document === 'undefined') return;
+      const mediaElements = document.querySelectorAll('video, audio');
+      const newUrls: string[] = [];
+
+      for (const el of Array.from(mediaElements)) {
+        const candidateUrls = extractMediaUrls(el as HTMLMediaElement);
+        for (const u of candidateUrls) {
+          if (
+            (u.startsWith('http://') || u.startsWith('https://')) &&
+            !reportedDomMediaUrls.has(u)
+          ) {
+            reportedDomMediaUrls.add(u);
+            newUrls.push(u);
+          }
+        }
+      }
+
+      if (newUrls.length > 0) {
+        const msg: ReportDomMediaMessage = {
+          type: 'REPORT_DOM_MEDIA',
+          resources: newUrls.map((url) => ({ url })),
+        };
+        safeSendMessage(msg);
+      }
+    }
+
+    domMediaRunner = createThrottledRunner(reportDomMedia, 300);
 
     // Initialize media floating bar manager
     const startMediaBar = () => {
@@ -293,39 +347,27 @@ export default defineContentScript({
       startMediaBar();
     }
 
-    function reportDomMedia() {
-      if (typeof document === 'undefined') return;
-      const mediaElements = document.querySelectorAll('video, audio');
-      const foundUrls = new Set<string>();
-
-      for (const el of Array.from(mediaElements)) {
-        const candidateUrls = extractMediaUrls(el as HTMLMediaElement);
-        for (const u of candidateUrls) {
-          if (u.startsWith('http://') || u.startsWith('https://')) {
-            foundUrls.add(u);
-          }
+    const isOnlyMediaBarHostMutation = (records: MutationRecord[]) =>
+      records.every((r) => {
+        if (r.addedNodes.length === 0 && r.removedNodes.length === 0) return true;
+        const isHost = (n: Node) =>
+          n instanceof Element && n.classList.contains('sheepget-mediabar-host');
+        for (const n of Array.from(r.addedNodes)) {
+          if (!isHost(n)) return false;
         }
-      }
+        for (const n of Array.from(r.removedNodes)) {
+          if (!isHost(n)) return false;
+        }
+        return true;
+      });
 
-      if (foundUrls.size > 0) {
-        const msg: ReportDomMediaMessage = {
-          type: 'REPORT_DOM_MEDIA',
-          resources: Array.from(foundUrls).map((url) => ({ url })),
-        };
-        safeSendMessage(msg);
-      }
-    }
-
-    let domMediaTimer: number | undefined;
     let domMediaObserver: MutationObserver | undefined;
     try {
-      domMediaObserver = new MutationObserver(() => {
-        // 路由切换会改写 DOM 而不一定改标题：顺带比对一次页面上下文。
-        requestPageContext();
-        clearTimeout(domMediaTimer);
-        domMediaTimer = window.setTimeout(() => {
-          reportDomMedia();
-        }, 300);
+      domMediaObserver = new MutationObserver((records) => {
+        if (isOnlyMediaBarHostMutation(records)) return;
+        // 路由切换会改写 DOM 而不一定改标题：仅顶层框架顺带比对页面上下文。
+        if (isTopFrame) requestPageContext();
+        domMediaRunner?.trigger();
       });
       domMediaObserver.observe(document.body || document.documentElement, {
         childList: true,

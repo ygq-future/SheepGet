@@ -92,7 +92,7 @@ type Target struct {
 	// “这条路径是否还是分类默认值”时拿它比较，不再自己拼相对子目录。
 	CategoryDirectory string            `json:"categoryDirectory"`
 	MaxConn           int               `json:"maxConn"`
-	Headers           map[string]string `json:"headers,omitempty"`
+	Headers           map[string]string `json:"-"`
 	PageURL           string            `json:"pageUrl,omitempty"`
 	TotalBytes        int64             `json:"totalBytes"`
 	MimeType          string            `json:"mimeType"`

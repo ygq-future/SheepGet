@@ -177,6 +177,9 @@ func (f *Fetcher) ProbeSize(ctx context.Context, playlists []*MediaPlaylist, max
 		return -1
 	}
 
+	probeCtx, probeCancel := context.WithCancel(ctx)
+	defer probeCancel()
+
 	lengths := make([]int64, len(segments))
 	ok := make([]bool, len(segments))
 	sem := make(chan struct{}, sizeProbeConcurrency)
@@ -186,13 +189,19 @@ func (f *Fetcher) ProbeSize(ctx context.Context, playlists []*MediaPlaylist, max
 		wg.Add(1)
 		go func(i int, seg Segment) {
 			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			if ctx.Err() != nil {
+			select {
+			case sem <- struct{}{}:
+			case <-probeCtx.Done():
 				return
 			}
-			size, err := f.headContentLength(ctx, seg)
+			defer func() { <-sem }()
+			if probeCtx.Err() != nil {
+				return
+			}
+			size, err := f.headContentLength(probeCtx, seg)
 			if err != nil || size <= 0 {
+				// 任一分片无法给出长度时整体结果为未知大小，立即中止其余探测。
+				probeCancel()
 				return
 			}
 			lengths[i] = size

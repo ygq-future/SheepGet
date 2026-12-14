@@ -32,6 +32,15 @@ function isSameMediaResource(a?: MediaResource, b?: MediaResource): boolean {
   );
 }
 
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 export function isOwnMutation(
   record: Pick<MutationRecord, 'addedNodes' | 'removedNodes'>,
   hosts: WeakSet<Node>,
@@ -215,6 +224,8 @@ interface TrackedPlayer {
   statusTimer?: ReturnType<typeof setTimeout>;
   menuCloseTimer?: ReturnType<typeof setTimeout>;
   closeAllMenuTimer?: ReturnType<typeof setTimeout>;
+  variantMenuCleanup?: () => void;
+  statusClickOverride?: () => void;
   videoCleanup?: () => void;
 }
 
@@ -389,6 +400,12 @@ export class MediaBarManager {
     }
   }
 
+  private cleanupVariantMenu(tracked: TrackedPlayer) {
+    tracked.variantMenuCleanup?.();
+    tracked.variantMenuCleanup = undefined;
+    tracked.shadowRoot?.querySelector?.('.variant-menu')?.remove();
+  }
+
   private cleanupTrackedMenus(tracked: TrackedPlayer) {
     if (tracked.statusTimer) {
       clearTimeout(tracked.statusTimer);
@@ -402,7 +419,8 @@ export class MediaBarManager {
       clearTimeout(tracked.closeAllMenuTimer);
       tracked.closeAllMenuTimer = undefined;
     }
-    tracked.shadowRoot?.querySelector?.('.variant-menu')?.remove();
+    tracked.statusClickOverride = undefined;
+    this.cleanupVariantMenu(tracked);
     const closeAllMenu = tracked.shadowRoot?.querySelector?.('.close-all-menu');
     if (closeAllMenu) {
       closeAllMenu.remove();
@@ -582,7 +600,7 @@ export class MediaBarManager {
 
     this.players.set(target, tracked);
     this.hosts.add(container);
-    document.body.appendChild(container);
+    (document.body || document.documentElement).appendChild(container);
 
     this.associateResource(tracked);
     this.renderBar(tracked);
@@ -696,6 +714,37 @@ export class MediaBarManager {
       }
     }
   }
+  private fetchVariants(
+    tracked: TrackedPlayer,
+    onResult: (variants: HLSVariantOption[]) => void,
+    onInvalidated?: () => void,
+  ): boolean {
+    const resource = tracked.resource;
+    if (!resource || !resource.isHls) return false;
+    const requestedUrl = resource.url;
+    tracked.loadingVariants = true;
+    return safeSendMessage<{ variants?: HLSVariantOption[] }>(
+      { type: 'GET_HLS_VARIANTS', url: requestedUrl, pageUrl: resource.pageUrl },
+      (resp) => {
+        if (tracked.resource?.url !== requestedUrl || tracked.dismissed || this.allDismissed) {
+          return;
+        }
+        tracked.loadingVariants = false;
+        const variants = resp?.variants || [];
+        tracked.variants = variants;
+        onResult(variants);
+      },
+      {
+        onContextInvalidated: () => {
+          if (tracked.resource?.url === requestedUrl) {
+            tracked.loadingVariants = false;
+          }
+          onInvalidated?.();
+        },
+      },
+    );
+  }
+
   private prefetchVariants(tracked: TrackedPlayer) {
     const resource = tracked.resource;
     if (
@@ -708,19 +757,10 @@ export class MediaBarManager {
     ) {
       return;
     }
-    tracked.loadingVariants = true;
-    safeSendMessage<{ variants?: HLSVariantOption[] }>(
-      { type: 'GET_HLS_VARIANTS', url: resource.url, pageUrl: resource.pageUrl },
-      (resp) => {
-        tracked.loadingVariants = false;
-        tracked.variants = resp?.variants || [];
-      },
-      {
-        onContextInvalidated: () => {
-          tracked.loadingVariants = false;
-          this.markContextInvalidated();
-        },
-      },
+    this.fetchVariants(
+      tracked,
+      () => {},
+      () => this.markContextInvalidated(),
     );
   }
 
@@ -800,20 +840,15 @@ export class MediaBarManager {
       clearTimeout(tracked.statusTimer);
       tracked.statusTimer = undefined;
     }
-    dlBtn.innerHTML = `<span class="status-msg" style="color:${color}">${text}</span>`;
+    dlBtn.innerHTML = `<span class="status-msg" style="color:${color}">${escapeHtml(text)}</span>`;
     if (title) {
       dlBtn.title = title;
     }
-    if (onClick) {
-      const handler = (e: MouseEvent) => {
-        e.stopPropagation();
-        onClick();
-      };
-      dlBtn.addEventListener('click', handler, { once: true });
-    }
+    tracked.statusClickOverride = onClick;
     this.update(tracked);
     if (restoreMs > 0) {
       tracked.statusTimer = setTimeout(() => {
+        tracked.statusClickOverride = undefined;
         if (!tracked.shadowRoot.querySelector('.variant-menu')) {
           this.renderBar(tracked);
           this.update(tracked);
@@ -839,6 +874,12 @@ export class MediaBarManager {
       }
       return 'MP4';
     };
+    const prevBarEl = shadow.getElementById('bar');
+    if (prevBarEl && this.resizeObserver) {
+      this.resizeObserver.unobserve(prevBarEl);
+    }
+    this.cleanupVariantMenu(tracked);
+    tracked.statusClickOverride = undefined;
     const badgeText = getFormatBadge(resource);
     shadow.innerHTML = `
       <style>
@@ -1002,28 +1043,18 @@ export class MediaBarManager {
       }
       if (!tracked.variants) {
         this.showLoadingMenu(tracked);
-        tracked.loadingVariants = true;
-        safeSendMessage<{ variants?: HLSVariantOption[] }>(
-          {
-            type: 'GET_HLS_VARIANTS',
-            url: tracked.resource.url,
-            pageUrl: tracked.resource.pageUrl,
-          },
-          (resp) => {
-            tracked.loadingVariants = false;
-            tracked.variants = resp?.variants || [];
-            if (tracked.variants.length > 1) {
-              this.showVariantMenu(tracked, tracked.variants);
+        this.fetchVariants(
+          tracked,
+          (variants) => {
+            if (variants.length > 1) {
+              this.showVariantMenu(tracked, variants);
             } else {
-              shadow.querySelector('.variant-menu')?.remove();
+              this.cleanupVariantMenu(tracked);
             }
           },
-          {
-            onContextInvalidated: () => {
-              tracked.loadingVariants = false;
-              shadow.querySelector('.variant-menu')?.remove();
-              this.markContextInvalidated();
-            },
+          () => {
+            this.cleanupVariantMenu(tracked);
+            this.markContextInvalidated();
           },
         );
       }
@@ -1051,6 +1082,12 @@ export class MediaBarManager {
     });
     dlBtn?.addEventListener('click', (e) => {
       e.stopPropagation();
+      if (tracked.statusClickOverride) {
+        const override = tracked.statusClickOverride;
+        tracked.statusClickOverride = undefined;
+        override();
+        return;
+      }
       if (this.isContextInvalidated || !isExtensionContextValid()) {
         this.showReloadPrompt(tracked);
         return;
@@ -1113,31 +1150,25 @@ export class MediaBarManager {
     }
 
     this.showLoadingMenu(tracked);
-    tracked.loadingVariants = true;
-    const sent = safeSendMessage<{ variants?: HLSVariantOption[] }>(
-      { type: 'GET_HLS_VARIANTS', url: resource.url, pageUrl: resource.pageUrl },
-      (resp) => {
-        tracked.loadingVariants = false;
-        tracked.variants = resp?.variants || [];
-        if (tracked.variants.length > 1) {
-          this.showVariantMenu(tracked, tracked.variants);
+    const sent = this.fetchVariants(
+      tracked,
+      (variants) => {
+        if (variants.length > 1) {
+          this.showVariantMenu(tracked, variants);
           return;
         }
-        tracked.shadowRoot.querySelector('.variant-menu')?.remove();
+        this.cleanupVariantMenu(tracked);
         this.triggerDownload(tracked);
       },
-      {
-        onContextInvalidated: () => {
-          tracked.loadingVariants = false;
-          tracked.shadowRoot.querySelector('.variant-menu')?.remove();
-          this.showReloadPrompt(tracked);
-        },
+      () => {
+        this.cleanupVariantMenu(tracked);
+        this.showReloadPrompt(tracked);
       },
     );
 
     if (!sent) {
       tracked.loadingVariants = false;
-      tracked.shadowRoot.querySelector('.variant-menu')?.remove();
+      this.cleanupVariantMenu(tracked);
       this.showReloadPrompt(tracked);
     }
   }
@@ -1176,7 +1207,7 @@ export class MediaBarManager {
   private scheduleHideMenu(tracked: TrackedPlayer) {
     if (tracked.menuCloseTimer) clearTimeout(tracked.menuCloseTimer);
     tracked.menuCloseTimer = setTimeout(() => {
-      tracked.shadowRoot.querySelector('.variant-menu')?.remove();
+      this.cleanupVariantMenu(tracked);
       tracked.menuCloseTimer = undefined;
     }, 200);
   }
@@ -1184,7 +1215,7 @@ export class MediaBarManager {
   private showVariantMenu(tracked: TrackedPlayer, variants: HLSVariantOption[]) {
     const shadow = tracked.shadowRoot;
     // 菜单追加在悬浮条之后，随它一起定位；选定或点空白后移除。
-    shadow.querySelector('.variant-menu')?.remove();
+    this.cleanupVariantMenu(tracked);
 
     const target = tracked.target;
     let duration = 0;
@@ -1248,7 +1279,7 @@ export class MediaBarManager {
       }
       item.addEventListener('click', (e) => {
         e.stopPropagation();
-        menu.remove();
+        this.cleanupVariantMenu(tracked);
         tracked.variantUri = v.uri;
         this.triggerDownload(tracked);
       });
@@ -1268,17 +1299,21 @@ export class MediaBarManager {
     const host = shadow.getElementById('bar');
     host?.appendChild(menu);
 
-    // 点击菜单与悬浮条外部时关闭。使用 pointerdown + composedPath 穿透 Shadow DOM
+    // 点击菜单与悬浮条外部时关闭。使用 pointerdown + composedPath 穿透 Shadow DOM，
+    // 并通过 variantMenuCleanup 确保任意关闭/销毁路径都撤销全局监听，杜绝监听器泄漏。
     const close = (ev: Event) => {
       const path = ev.composedPath();
       if (!path.includes(menu) && !path.includes(tracked.container)) {
-        menu.remove();
-        document.removeEventListener('pointerdown', close, true);
+        this.cleanupVariantMenu(tracked);
       }
     };
-    setTimeout(() => {
+    const attachTimer = setTimeout(() => {
       document.addEventListener('pointerdown', close, true);
     }, 0);
+    tracked.variantMenuCleanup = () => {
+      clearTimeout(attachTimer);
+      document.removeEventListener('pointerdown', close, true);
+    };
   }
 
   private triggerDownload(tracked: TrackedPlayer) {

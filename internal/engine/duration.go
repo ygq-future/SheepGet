@@ -84,7 +84,7 @@ func (s *remoteMediaSource) fetch(off, length int64) ([]byte, error) {
 	applyRequestHeaders(req, s.creds)
 	req.Close = true
 
-	resp, err := s.downloader.client.Do(req)
+	resp, err := s.downloader.GetClientForDownload().Do(req)
 	if err != nil {
 		return nil, err
 	}

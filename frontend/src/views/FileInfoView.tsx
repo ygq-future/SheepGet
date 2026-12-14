@@ -99,7 +99,11 @@ export function FileInfoView() {
   const [manualProbing, setManualProbing] = useState(false);
   const probeSeqRef = useRef(0);
   const filenameSeqRef = useRef(0);
+  const dirSeqRef = useRef(0);
   const categorySeqRef = useRef(0);
+  const urlDebounceRef = useRef<number | null>(null);
+  const nameConflictTimerRef = useRef<number | null>(null);
+  const dirConflictTimerRef = useRef<number | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   // 时长是异步读出来的：先转加载动画，读到了就显示，读不到就不再显示——它是附加信息，
   // 不参与任何下载决策，因此绝不阻塞别的操作，也绝不编一个数值出来。
@@ -110,12 +114,29 @@ export function FileInfoView() {
   // 每来一次就发一次范围请求实在没必要。
   const durationKeyRef = useRef('');
 
+  const clearPendingInputTimers = useCallback(() => {
+    if (urlDebounceRef.current !== null) {
+      window.clearTimeout(urlDebounceRef.current);
+      urlDebounceRef.current = null;
+    }
+    if (nameConflictTimerRef.current !== null) {
+      window.clearTimeout(nameConflictTimerRef.current);
+      nameConflictTimerRef.current = null;
+    }
+    if (dirConflictTimerRef.current !== null) {
+      window.clearTimeout(dirConflictTimerRef.current);
+      dirConflictTimerRef.current = null;
+    }
+  }, []);
+
   const invalidateInFlight = useCallback(() => {
+    clearPendingInputTimers();
     probeSeqRef.current += 1;
     filenameSeqRef.current += 1;
+    dirSeqRef.current += 1;
     categorySeqRef.current += 1;
     setManualProbing(false);
-  }, []);
+  }, [clearPendingInputTimers]);
 
   const resetDuration = useCallback(() => {
     durationSeqRef.current += 1;
@@ -208,11 +229,15 @@ export function FileInfoView() {
       patch(patchFromProbedItem(item, current));
       if (item.url && (item.filename || current.filename)) {
         void (async () => {
-          const checkName = item.filename || current.filename;
-          const checkDir = item.directory || current.directory;
-          if (checkDir && checkName) {
-            const conf = await CheckURLFilesExist(item.url, checkDir, checkName);
-            patch(reuseFields(conf), item.id);
+          try {
+            const checkName = item.filename || current.filename;
+            const checkDir = item.directory || current.directory;
+            if (checkDir && checkName) {
+              const conf = await CheckURLFilesExist(item.url, checkDir, checkName);
+              patch(reuseFields(conf), item.id);
+            }
+          } catch (err) {
+            console.error('Failed to check URL files:', err);
           }
         })();
       }
@@ -295,10 +320,12 @@ export function FileInfoView() {
       }
     });
 
+    let ignore = false;
     // Fetch initial active request
     void (async () => {
       try {
         const item = await GetActiveFileInfo();
+        if (ignore) return;
         if (item) {
           if (useFileInfoDraftStore.getState().activeItemId === item.id && !item.probing) {
             applyProbedItem(item);
@@ -312,11 +339,13 @@ export function FileInfoView() {
     })();
 
     return () => {
+      ignore = true;
+      clearPendingInputTimers();
       unlistenNext();
       unlistenQueue();
       unlistenUpdated();
     };
-  }, [loadSettings, initItem, applyProbedItem]);
+  }, [loadSettings, initItem, applyProbedItem, clearPendingInputTimers]);
 
   // 兜底同步：当窗口冷启动创建 WebView2 期间，若后端在前端挂载前就已经广播过 FileInfoUpdated，
   // 或当前项正处于后台探测（activeItem.probing 为 true），定时向后端轮询一次最新状态，
@@ -543,25 +572,35 @@ export function FileInfoView() {
     try {
       const owner = useFileInfoDraftStore.getState().activeItemId;
       const selected = await SelectDirectory(directory);
-      if (selected) {
-        patch({ directory: selected, dirEdited: true }, owner);
-        if (filename) {
-          if (activeItem?.duplicateTask) {
-            const conf = await CheckURLFilesExist(url, selected, filename);
-            patch({ ...reuseFields(conf), suggestedFilename: conf.suggestedFilename }, owner);
-          } else {
-            const conf = await CheckFileConflict(selected, filename);
-            patch({ fileConflict: conf.exists, suggestedFilename: conf.suggestedFilename }, owner);
-          }
-          await refreshDuplicateDecision(owner, url, selected, filename, { keepSelection: true });
+      if (!selected) return;
+      if (owner !== useFileInfoDraftStore.getState().activeItemId) return;
+
+      const seq = ++dirSeqRef.current;
+      patch({ directory: selected, dirEdited: true }, owner);
+      const latest = useFileInfoDraftStore.getState().draft;
+      if (latest.filename) {
+        if (activeItem?.duplicateTask) {
+          const conf = await CheckURLFilesExist(latest.url, selected, latest.filename);
+          if (seq !== dirSeqRef.current) return;
+          patch({ ...reuseFields(conf), suggestedFilename: conf.suggestedFilename }, owner);
+        } else {
+          const conf = await CheckFileConflict(selected, latest.filename);
+          if (seq !== dirSeqRef.current) return;
+          patch({ fileConflict: conf.exists, suggestedFilename: conf.suggestedFilename }, owner);
         }
+        await refreshDuplicateDecision(
+          owner,
+          latest.url,
+          selected,
+          latest.filename,
+          { keepSelection: true },
+          () => seq === dirSeqRef.current,
+        );
       }
     } catch (err) {
       console.error('Failed to select directory:', err);
     }
   };
-
-  // 选定清晰度后固定：调用后端把这一版的事实（大小、时长）取回来，后端会再推一条
 
   const handleConfirm = useCallback(
     async (actionOverride?: duplicateModels.Action, e?: SyntheticEvent) => {
@@ -823,8 +862,15 @@ export function FileInfoView() {
                   value={url}
                   error={Boolean(error && error === '请输入下载链接')}
                   onChange={(e) => {
-                    patch({ url: e.target.value, error: null });
-                    void probeManualURL(e.target.value);
+                    const nextUrl = e.target.value;
+                    patch({ url: nextUrl, error: null });
+                    if (urlDebounceRef.current !== null) {
+                      window.clearTimeout(urlDebounceRef.current);
+                    }
+                    urlDebounceRef.current = window.setTimeout(() => {
+                      urlDebounceRef.current = null;
+                      void probeManualURL(nextUrl);
+                    }, 300);
                   }}
                   placeholder="https://..."
                 />
@@ -988,18 +1034,26 @@ export function FileInfoView() {
                           });
                           const owner = useFileInfoDraftStore.getState().activeItemId;
                           void (async () => {
-                            const baseName = originalFilename || activeItem?.filename || filename;
-                            if (directory && baseName) {
-                              const conf = await CheckURLFilesExist(url, directory, baseName);
-                              if (conf.suggestedFilename) {
-                                patch(
-                                  {
-                                    filename: conf.suggestedFilename,
-                                    fileConflict: false,
-                                  },
-                                  owner,
-                                );
+                            try {
+                              const baseName = originalFilename || activeItem?.filename || filename;
+                              if (directory && baseName) {
+                                const conf = await CheckURLFilesExist(url, directory, baseName);
+                                if (
+                                  conf.suggestedFilename &&
+                                  useFileInfoDraftStore.getState().draft.selectedAction ===
+                                    duplicateModels.Action.ActionCopy
+                                ) {
+                                  patch(
+                                    {
+                                      filename: conf.suggestedFilename,
+                                      fileConflict: false,
+                                    },
+                                    owner,
+                                  );
+                                }
                               }
+                            } catch (err) {
+                              console.error('Failed to compute numbered copy filename:', err);
                             }
                           })();
                         }}
@@ -1153,18 +1207,40 @@ export function FileInfoView() {
                       })();
                     }
 
+                    if (nameConflictTimerRef.current !== null) {
+                      window.clearTimeout(nameConflictTimerRef.current);
+                      nameConflictTimerRef.current = null;
+                    }
                     if (directory) {
                       const owner = useFileInfoDraftStore.getState().activeItemId;
-                      void (async () => {
-                        const conf = await CheckFileConflict(directory, newName);
-                        patch(
-                          { fileConflict: conf.exists, suggestedFilename: conf.suggestedFilename },
-                          owner,
-                        );
-                        await refreshDuplicateDecision(owner, url, directory, newName, {
-                          keepSelection: true,
-                        });
-                      })();
+                      nameConflictTimerRef.current = window.setTimeout(() => {
+                        nameConflictTimerRef.current = null;
+                        void (async () => {
+                          try {
+                            const latest = useFileInfoDraftStore.getState().draft;
+                            const targetDir = latest.directory || directory;
+                            const conf = await CheckFileConflict(targetDir, newName);
+                            if (seq !== filenameSeqRef.current) return;
+                            patch(
+                              {
+                                fileConflict: conf.exists,
+                                suggestedFilename: conf.suggestedFilename,
+                              },
+                              owner,
+                            );
+                            await refreshDuplicateDecision(
+                              owner,
+                              latest.url,
+                              targetDir,
+                              newName,
+                              { keepSelection: true },
+                              () => seq === filenameSeqRef.current,
+                            );
+                          } catch (err) {
+                            console.error('Failed to check file conflict:', err);
+                          }
+                        })();
+                      }, 150);
                     }
                   }}
                   // 改名可能改变后缀，也就改变了「能不能读出时长」；每敲一个字都去读一次没必要。
@@ -1218,18 +1294,40 @@ export function FileInfoView() {
                   onChange={(e) => {
                     const newDir = e.target.value;
                     patch({ directory: newDir, dirEdited: true });
+                    const seq = ++dirSeqRef.current;
+                    if (dirConflictTimerRef.current !== null) {
+                      window.clearTimeout(dirConflictTimerRef.current);
+                      dirConflictTimerRef.current = null;
+                    }
                     if (filename) {
                       const owner = useFileInfoDraftStore.getState().activeItemId;
-                      void (async () => {
-                        const conf = await CheckFileConflict(newDir, filename);
-                        patch(
-                          { fileConflict: conf.exists, suggestedFilename: conf.suggestedFilename },
-                          owner,
-                        );
-                        await refreshDuplicateDecision(owner, url, newDir, filename, {
-                          keepSelection: true,
-                        });
-                      })();
+                      dirConflictTimerRef.current = window.setTimeout(() => {
+                        dirConflictTimerRef.current = null;
+                        void (async () => {
+                          try {
+                            const latest = useFileInfoDraftStore.getState().draft;
+                            const conf = await CheckFileConflict(newDir, latest.filename);
+                            if (seq !== dirSeqRef.current) return;
+                            patch(
+                              {
+                                fileConflict: conf.exists,
+                                suggestedFilename: conf.suggestedFilename,
+                              },
+                              owner,
+                            );
+                            await refreshDuplicateDecision(
+                              owner,
+                              latest.url,
+                              newDir,
+                              latest.filename,
+                              { keepSelection: true },
+                              () => seq === dirSeqRef.current,
+                            );
+                          } catch (err) {
+                            console.error('Failed to check directory conflict:', err);
+                          }
+                        })();
+                      }, 150);
                     }
                   }}
                   className="h-8 flex-1 font-mono text-xs"

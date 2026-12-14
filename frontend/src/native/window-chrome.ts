@@ -80,16 +80,6 @@ function installMouseGesture(): void {
     { capture: true },
   );
 
-  window.addEventListener(
-    'click',
-    (event) => {
-      if (event.detail !== 0) return;
-      const kind = controlUnderPoint(event.clientX, event.clientY);
-      if (kind) runWindowControl(kind);
-    },
-    { capture: true },
-  );
-
   window.addEventListener('blur', () => {
     pressed = null;
   });

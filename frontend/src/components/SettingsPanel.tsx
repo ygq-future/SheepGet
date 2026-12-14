@@ -206,6 +206,154 @@ interface CustomCategoryItemProps {
   handleCommitNewExtension: (isCustom: boolean, index: number) => Promise<void>;
 }
 
+interface CategoryDirectoryInputProps {
+  cat: configModels.CategoryConfig;
+  isCustom: boolean;
+  idx: number;
+  catDirDrafts: Record<string, string>;
+  setCatDirDrafts: React.Dispatch<React.SetStateAction<Record<string, string>>>;
+  onCommit: (isCustom: boolean, index: number, rawPath: string) => Promise<void>;
+  onSelect: (isCustom: boolean, index: number) => Promise<void>;
+  trailing?: React.ReactNode;
+}
+
+function CategoryDirectoryInput({
+  cat,
+  isCustom,
+  idx,
+  catDirDrafts,
+  setCatDirDrafts,
+  onCommit,
+  onSelect,
+  trailing,
+}: CategoryDirectoryInputProps) {
+  const commit = () => {
+    const val = cat.id in catDirDrafts ? catDirDrafts[cat.id] : cat.directory || '';
+    void onCommit(isCustom, idx, val);
+    setCatDirDrafts((prev) => {
+      if (!(cat.id in prev)) return prev;
+      const next = { ...prev };
+      delete next[cat.id];
+      return next;
+    });
+  };
+  return (
+    <div className="flex max-w-md min-w-0 flex-1 items-center justify-end gap-1.5">
+      <div className="flex flex-1 items-center overflow-hidden rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/40 focus-within:border-[var(--border-focus)]">
+        <span className="shrink-0 px-2 font-mono text-[11px] text-[var(--text-muted)] select-none">
+          默认路径 /
+        </span>
+        <Input
+          value={cat.id in catDirDrafts ? catDirDrafts[cat.id] : cat.directory || ''}
+          onChange={(e) => setCatDirDrafts((prev) => ({ ...prev, [cat.id]: e.target.value }))}
+          onBlur={commit}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              commit();
+            }
+          }}
+          placeholder="子目录 (留空存入根目录)"
+          className="h-7 flex-1 border-0 bg-transparent px-1 font-mono text-xs shadow-none focus-visible:ring-0"
+        />
+      </div>
+      <Button
+        variant="secondary"
+        size="sm"
+        onClick={() => void onSelect(isCustom, idx)}
+        className="h-7 shrink-0 gap-1 px-2 text-xs"
+      >
+        <Folder className="h-3 w-3" />
+        <span>浏览</span>
+      </Button>
+      {trailing}
+    </div>
+  );
+}
+
+interface CategoryExtensionChipsProps {
+  cat: configModels.CategoryConfig;
+  isCustom: boolean;
+  idx: number;
+  addingExtCatId: string | null;
+  setAddingExtCatId: (id: string | null) => void;
+  newExtVal: string;
+  setNewExtVal: (val: string) => void;
+  onRemoveExtension: (isCustom: boolean, index: number, ext: string) => Promise<void>;
+  onCommitNewExtension: (isCustom: boolean, index: number) => Promise<void>;
+  footer?: React.ReactNode;
+}
+
+function CategoryExtensionChips({
+  cat,
+  isCustom,
+  idx,
+  addingExtCatId,
+  setAddingExtCatId,
+  newExtVal,
+  setNewExtVal,
+  onRemoveExtension,
+  onCommitNewExtension,
+  footer,
+}: CategoryExtensionChipsProps) {
+  return (
+    <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+      {(cat.extensions || []).map((ext) => (
+        <span
+          key={ext}
+          className="group inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-hover)] hover:text-[var(--text-primary)]"
+        >
+          <span>.{ext}</span>
+          <button
+            type="button"
+            onClick={() => void onRemoveExtension(isCustom, idx, ext)}
+            className="opacity-50 hover:text-red-500 hover:opacity-100"
+            title={`移除 .${ext}`}
+          >
+            <X className="h-3 w-3" />
+          </button>
+        </span>
+      ))}
+
+      {addingExtCatId === cat.id ? (
+        <span className="inline-flex items-center rounded-md border border-[var(--accent)] bg-[var(--accent-muted)]/20 px-1.5 py-0.5">
+          <span className="font-mono text-[11px] text-[var(--accent)]">.</span>
+          <input
+            autoFocus
+            type="text"
+            value={newExtVal}
+            onChange={(e) => setNewExtVal(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                void onCommitNewExtension(isCustom, idx);
+              } else if (e.key === 'Escape') {
+                setAddingExtCatId(null);
+              }
+            }}
+            onBlur={() => void onCommitNewExtension(isCustom, idx)}
+            placeholder="后缀"
+            className="w-14 bg-transparent font-mono text-[11px] text-[var(--text-primary)] outline-none"
+          />
+        </span>
+      ) : (
+        <button
+          type="button"
+          onClick={() => {
+            setAddingExtCatId(cat.id);
+            setNewExtVal('');
+          }}
+          className="inline-flex items-center gap-0.5 rounded-md border border-dashed border-[var(--border-subtle)] px-1.5 py-0.5 text-[11px] text-[var(--text-muted)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
+        >
+          <Plus className="h-3 w-3" />
+          <span>添加</span>
+        </button>
+      )}
+      {footer}
+    </div>
+  );
+}
+
 function CustomCategoryItem({
   cat,
   idx,
@@ -287,118 +435,38 @@ function CustomCategoryItem({
             className="h-7 w-28 px-2 text-xs font-semibold"
           />
         </div>
-        <div className="flex max-w-md min-w-0 flex-1 items-center justify-end gap-1.5">
-          <div className="flex flex-1 items-center overflow-hidden rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/40 focus-within:border-[var(--border-focus)]">
-            <span className="shrink-0 px-2 font-mono text-[11px] text-[var(--text-muted)] select-none">
-              默认路径 /
-            </span>
-            <Input
-              value={cat.id in catDirDrafts ? catDirDrafts[cat.id] : cat.directory || ''}
-              onChange={(e) => {
-                setCatDirDrafts((prev) => ({ ...prev, [cat.id]: e.target.value }));
-              }}
-              onBlur={() => {
-                const val = cat.id in catDirDrafts ? catDirDrafts[cat.id] : cat.directory || '';
-                void handleCommitCategoryDirectory(true, idx, val);
-                setCatDirDrafts((prev) => {
-                  const next = { ...prev };
-                  delete next[cat.id];
-                  return next;
-                });
-              }}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') {
-                  e.preventDefault();
-                  const val = cat.id in catDirDrafts ? catDirDrafts[cat.id] : cat.directory || '';
-                  void handleCommitCategoryDirectory(true, idx, val);
-                  setCatDirDrafts((prev) => {
-                    const next = { ...prev };
-                    delete next[cat.id];
-                    return next;
-                  });
-                }
-              }}
-              placeholder="子目录 (留空存入根目录)"
-              className="h-7 flex-1 border-0 bg-transparent px-1 font-mono text-xs shadow-none focus-visible:ring-0"
-            />
-          </div>
-          <Button
-            variant="secondary"
-            size="sm"
-            onClick={() => {
-              void handleSelectCategoryDirectory(true, idx);
-            }}
-            className="h-7 shrink-0 gap-1 px-2 text-xs"
-          >
-            <Folder className="h-3 w-3" />
-            <span>浏览</span>
-          </Button>
-          <button
-            type="button"
-            onClick={() => {
-              void handleDeleteCustomCategory(idx);
-            }}
-            className="rounded p-1 text-red-500 transition-colors hover:bg-red-500/10 hover:text-red-600"
-            title="删除分类"
-          >
-            <Trash2 className="h-3.5 w-3.5" />
-          </button>
-        </div>
-      </div>
-
-      <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-        {(cat.extensions || []).map((ext) => (
-          <span
-            key={ext}
-            className="group inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-hover)] hover:text-[var(--text-primary)]"
-          >
-            <span>.{ext}</span>
+        <CategoryDirectoryInput
+          cat={cat}
+          isCustom
+          idx={idx}
+          catDirDrafts={catDirDrafts}
+          setCatDirDrafts={setCatDirDrafts}
+          onCommit={handleCommitCategoryDirectory}
+          onSelect={handleSelectCategoryDirectory}
+          trailing={
             <button
               type="button"
-              onClick={() => void handleRemoveExtension(true, idx, ext)}
-              className="opacity-50 hover:text-red-500 hover:opacity-100"
-              title={`移除 .${ext}`}
+              onClick={() => void handleDeleteCustomCategory(idx)}
+              className="rounded p-1 text-red-500 transition-colors hover:bg-red-500/10 hover:text-red-600"
+              title="删除分类"
             >
-              <X className="h-3 w-3" />
+              <Trash2 className="h-3.5 w-3.5" />
             </button>
-          </span>
-        ))}
-
-        {addingExtCatId === cat.id ? (
-          <span className="inline-flex items-center rounded-md border border-[var(--accent)] bg-[var(--accent-muted)]/20 px-1.5 py-0.5">
-            <span className="font-mono text-[11px] text-[var(--accent)]">.</span>
-            <input
-              autoFocus
-              type="text"
-              value={newExtVal}
-              onChange={(e) => setNewExtVal(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') {
-                  e.preventDefault();
-                  void handleCommitNewExtension(true, idx);
-                } else if (e.key === 'Escape') {
-                  setAddingExtCatId(null);
-                }
-              }}
-              onBlur={() => void handleCommitNewExtension(true, idx)}
-              placeholder="后缀"
-              className="w-14 bg-transparent font-mono text-[11px] text-[var(--text-primary)] outline-none"
-            />
-          </span>
-        ) : (
-          <button
-            type="button"
-            onClick={() => {
-              setAddingExtCatId(cat.id);
-              setNewExtVal('');
-            }}
-            className="inline-flex items-center gap-0.5 rounded-md border border-dashed border-[var(--border-subtle)] px-1.5 py-0.5 text-[11px] text-[var(--text-muted)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
-          >
-            <Plus className="h-3 w-3" />
-            <span>添加</span>
-          </button>
-        )}
+          }
+        />
       </div>
+
+      <CategoryExtensionChips
+        cat={cat}
+        isCustom
+        idx={idx}
+        addingExtCatId={addingExtCatId}
+        setAddingExtCatId={setAddingExtCatId}
+        newExtVal={newExtVal}
+        setNewExtVal={setNewExtVal}
+        onRemoveExtension={handleRemoveExtension}
+        onCommitNewExtension={handleCommitNewExtension}
+      />
     </Reorder.Item>
   );
 }
@@ -500,9 +568,19 @@ export function SettingsPanel({
   const [newExtVal, setNewExtVal] = useState('');
   const [resettingExtCatId, setResettingExtCatId] = useState<string | null>(null);
   const reorderTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const accentTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [maxConcurrentDraft, setMaxConcurrentDraft] = useState<number | null>(null);
+  const [defaultConnDraft, setDefaultConnDraft] = useState<number | null>(null);
   const [reorderedCategories, setReorderedCategories] = useState<
     configModels.CategoryConfig[] | null
   >(null);
+
+  useEffect(() => {
+    return () => {
+      if (reorderTimerRef.current) clearTimeout(reorderTimerRef.current);
+      if (accentTimerRef.current) clearTimeout(accentTimerRef.current);
+    };
+  }, []);
   const [speedLimitDraft, setSpeedLimitDraft] = useState<string | null>(null);
   const [serverPortDraft, setServerPortDraft] = useState<string | null>(null);
   const [apiKeyDraft, setAPIKeyDraft] = useState<string | null>(null);
@@ -521,73 +599,91 @@ export function SettingsPanel({
 
   const currentTabMeta = SETTINGS_TABS.find((tab) => tab.id === activeTab) ?? SETTINGS_TABS[0];
 
-  const handleLaunchAtStartupChange = async (checked: boolean) => {
+  const patchGeneral = async (
+    changes: Partial<configModels.GeneralConfig>,
+    successMsg?: string,
+    errorPrefix = '更新常规设置失败',
+  ) => {
     try {
       await updateSettings({
-        general: new configModels.GeneralConfig({
-          ...general,
-          launchAtStartup: checked,
-        }),
+        general: new configModels.GeneralConfig({ ...general, ...changes }),
       });
-      showToast(checked ? '已开启开机启动' : '已关闭开机启动', 'success');
+      if (successMsg) showToast(successMsg, 'success');
     } catch (err) {
-      showToast(`设置开机启动失败: ${String(err)}`, 'error');
-    }
-  };
-  const handleSilentStartupChange = async (checked: boolean) => {
-    try {
-      await updateSettings({
-        general: new configModels.GeneralConfig({
-          ...general,
-          silentStartup: checked,
-        }),
-      });
-      showToast(checked ? '已开启静默启动' : '已关闭静默启动', 'success');
-    } catch (err) {
-      showToast(`设置静默启动失败: ${String(err)}`, 'error');
+      showToast(`${errorPrefix}: ${String(err)}`, 'error');
     }
   };
 
-  const handleLightweightModeChange = async (checked: boolean) => {
+  const patchDownload = async (
+    changes: Partial<configModels.DownloadConfig>,
+    successMsg?: string,
+    errorPrefix = '更新下载设置失败',
+  ) => {
     try {
       await updateSettings({
-        general: new configModels.GeneralConfig({
-          ...general,
-          lightweightMode: checked,
-        }),
+        download: new configModels.DownloadConfig({ ...download, ...changes }),
       });
-      showToast(checked ? '已开启轻量模式' : '已关闭轻量模式', 'success');
+      if (successMsg) showToast(successMsg, 'success');
     } catch (err) {
-      showToast(`设置轻量模式失败: ${String(err)}`, 'error');
+      showToast(`${errorPrefix}: ${String(err)}`, 'error');
     }
   };
 
-  const handleEnableLoggingChange = async (checked: boolean) => {
+  const patchAppearance = async (changes: Partial<configModels.AppearanceConfig>) => {
     try {
       await updateSettings({
-        general: new configModels.GeneralConfig({
-          ...general,
-          enableLogging: checked,
-        }),
+        appearance: new configModels.AppearanceConfig({ ...appearance, ...changes }),
       });
-      showToast(checked ? '已开启运行日志' : '已关闭运行日志', 'success');
     } catch (err) {
-      showToast(`设置运行日志失败: ${String(err)}`, 'error');
+      showToast(`更新外观设置失败: ${String(err)}`, 'error');
     }
   };
-  const handleAutomaticUpdateCheckChange = async (checked: boolean) => {
+
+  const patchTakeover = async (
+    changes: Partial<configModels.TakeoverConfig>,
+    successMsg?: string,
+    errorPrefix = '更新接管设置失败',
+  ) => {
     try {
       await updateSettings({
-        general: new configModels.GeneralConfig({
-          ...general,
-          checkUpdateOnStartup: checked,
-        }),
+        takeover: new configModels.TakeoverConfig({ ...takeover, ...changes }),
       });
-      showToast(checked ? '已开启自动检查更新' : '已关闭自动检查更新', 'success');
+      if (successMsg) showToast(successMsg, 'success');
     } catch (err) {
-      showToast(`设置自动检查更新失败: ${String(err)}`, 'error');
+      showToast(`${errorPrefix}: ${String(err)}`, 'error');
     }
   };
+
+  const handleLaunchAtStartupChange = (checked: boolean) =>
+    patchGeneral(
+      { launchAtStartup: checked },
+      checked ? '已开启开机启动' : '已关闭开机启动',
+      '设置开机启动失败',
+    );
+  const handleSilentStartupChange = (checked: boolean) =>
+    patchGeneral(
+      { silentStartup: checked },
+      checked ? '已开启静默启动' : '已关闭静默启动',
+      '设置静默启动失败',
+    );
+  const handleLightweightModeChange = (checked: boolean) =>
+    patchGeneral(
+      { lightweightMode: checked },
+      checked ? '已开启轻量模式' : '已关闭轻量模式',
+      '设置轻量模式失败',
+    );
+  const handleEnableLoggingChange = (checked: boolean) =>
+    patchGeneral(
+      { enableLogging: checked },
+      checked ? '已开启运行日志' : '已关闭运行日志',
+      '设置运行日志失败',
+    );
+  const handleAutomaticUpdateCheckChange = (checked: boolean) =>
+    patchGeneral(
+      { checkUpdateOnStartup: checked },
+      checked ? '已开启自动检查更新' : '已关闭自动检查更新',
+      '设置自动检查更新失败',
+    );
 
   const serverPort = serverPortDraft ?? String(general.serverPort || Ports.DefaultServer);
 
@@ -872,51 +968,12 @@ export function SettingsPanel({
     }
   };
 
-  const handlePauseShortcutChange = async (key: string) => {
-    try {
-      await updateSettings({
-        takeover: new configModels.TakeoverConfig({
-          ...takeover,
-          pauseShortcut: key,
-        }),
-      });
-      showToast('暂停接管快捷键已更新', 'success');
-    } catch (err) {
-      showToast(`更新快捷键失败: ${String(err)}`, 'error');
-    }
-  };
-
-  const handleForceShortcutChange = async (key: string) => {
-    try {
-      await updateSettings({
-        takeover: new configModels.TakeoverConfig({
-          ...takeover,
-          forceShortcut: key,
-        }),
-      });
-      showToast('强制接管快捷键已更新', 'success');
-    } catch (err) {
-      showToast(`更新快捷键失败: ${String(err)}`, 'error');
-    }
-  };
-
-  const handleThemeChange = async (theme: configModels.ThemeMode) => {
-    await updateSettings({
-      appearance: new configModels.AppearanceConfig({
-        ...appearance,
-        theme,
-      }),
-    });
-  };
-
-  const handleAccentChange = async (accentColor: string) => {
-    await updateSettings({
-      appearance: new configModels.AppearanceConfig({
-        ...appearance,
-        accentColor,
-      }),
-    });
-  };
+  const handlePauseShortcutChange = (key: string) =>
+    patchTakeover({ pauseShortcut: key }, '暂停接管快捷键已更新', '更新快捷键失败');
+  const handleForceShortcutChange = (key: string) =>
+    patchTakeover({ forceShortcut: key }, '强制接管快捷键已更新', '更新快捷键失败');
+  const handleThemeChange = (theme: configModels.ThemeMode) => patchAppearance({ theme });
+  const handleAccentChange = (accentColor: string) => patchAppearance({ accentColor });
 
   const requestChangeDefaultDir = async (newDir: string) => {
     const trimmed = newDir.trim();
@@ -999,89 +1056,26 @@ export function SettingsPanel({
     await requestChangeDefaultDir(rawPath);
   };
 
-  const handleDuplicatePolicyChange = async (policy: string) => {
-    await updateSettings({
-      download: new configModels.DownloadConfig({
-        ...download,
-        duplicateUrlPolicy: policy as configModels.DuplicateURLPolicy,
-      }),
+  const handleDuplicatePolicyChange = (policy: string) =>
+    patchDownload({ duplicateUrlPolicy: policy as configModels.DuplicateURLPolicy });
+  const handlePreDownloadChange = (preDownload: boolean) =>
+    patchDownload({
+      preDownload,
+      skipFileInfoConfirm: preDownload ? download.skipFileInfoConfirm : false,
     });
-  };
-
-  const handlePreDownloadChange = async (preDownload: boolean) => {
-    await updateSettings({
-      download: new configModels.DownloadConfig({
-        ...download,
-        preDownload,
-        skipFileInfoConfirm: preDownload ? download.skipFileInfoConfirm : false,
-      }),
-    });
-  };
-
-  const handleSkipFileInfoConfirmChange = async (skipFileInfoConfirm: boolean) => {
-    await updateSettings({
-      download: new configModels.DownloadConfig({
-        ...download,
-        skipFileInfoConfirm,
-      }),
-    });
-  };
-
-  const handleMaxConcurrentChange = async (val: number) => {
-    await updateSettings({
-      download: new configModels.DownloadConfig({
-        ...download,
-        maxConcurrentDownloads: val,
-      }),
-    });
-  };
-
-  const handleDefaultConnChange = async (val: number) => {
-    await updateSettings({
-      download: new configModels.DownloadConfig({
-        ...download,
-        defaultConnectionsPerTask: val,
-      }),
-    });
-  };
-
-  const handleShowProgressWindowChange = async (showProgressWindow: boolean) => {
-    await updateSettings({
-      download: new configModels.DownloadConfig({
-        ...download,
-        showProgressWindow,
-      }),
-    });
-  };
-
-  const handleKeepCompletedInfoChange = async (keepCompletedInfo: boolean) => {
-    await updateSettings({
-      download: new configModels.DownloadConfig({
-        ...download,
-        keepCompletedInfo,
-      }),
-    });
-  };
-
-  const handleFocusProgressWindowOnCompleteChange = async (
-    focusProgressWindowOnComplete: boolean,
-  ) => {
-    await updateSettings({
-      download: new configModels.DownloadConfig({
-        ...download,
-        focusProgressWindowOnComplete,
-      }),
-    });
-  };
-
-  const handleAutoRemoveCompletedChange = async (autoRemoveCompletedOnOpen: boolean) => {
-    await updateSettings({
-      download: new configModels.DownloadConfig({
-        ...download,
-        autoRemoveCompletedOnOpen,
-      }),
-    });
-  };
+  const handleSkipFileInfoConfirmChange = (skipFileInfoConfirm: boolean) =>
+    patchDownload({ skipFileInfoConfirm });
+  const handleMaxConcurrentChange = (val: number) => patchDownload({ maxConcurrentDownloads: val });
+  const handleDefaultConnChange = (val: number) =>
+    patchDownload({ defaultConnectionsPerTask: val });
+  const handleShowProgressWindowChange = (showProgressWindow: boolean) =>
+    patchDownload({ showProgressWindow });
+  const handleKeepCompletedInfoChange = (keepCompletedInfo: boolean) =>
+    patchDownload({ keepCompletedInfo });
+  const handleFocusProgressWindowOnCompleteChange = (focusProgressWindowOnComplete: boolean) =>
+    patchDownload({ focusProgressWindowOnComplete });
+  const handleAutoRemoveCompletedChange = (autoRemoveCompletedOnOpen: boolean) =>
+    patchDownload({ autoRemoveCompletedOnOpen });
 
   const handleSelectTempDir = async () => {
     try {
@@ -1131,14 +1125,8 @@ export function SettingsPanel({
     }
   };
 
-  const handleUseServerFileTimeChange = async (useServerFileTime: boolean) => {
-    await updateSettings({
-      download: new configModels.DownloadConfig({
-        ...download,
-        useServerFileTime,
-      }),
-    });
-  };
+  const handleUseServerFileTimeChange = (useServerFileTime: boolean) =>
+    patchDownload({ useServerFileTime });
 
   const isCategoryNameDuplicate = (name: string, excludeId?: string): boolean => {
     const clean = name.trim().toLowerCase();
@@ -1198,12 +1186,7 @@ export function SettingsPanel({
     const temp = list[index];
     list[index] = list[targetIndex];
     list[targetIndex] = temp;
-    await updateSettings({
-      download: new configModels.DownloadConfig({
-        ...download,
-        customCategories: list,
-      }),
-    });
+    await patchDownload({ customCategories: list });
   };
 
   const handleReorderCustomCategories = (newOrder: configModels.CategoryConfig[]) => {
@@ -1212,14 +1195,22 @@ export function SettingsPanel({
       clearTimeout(reorderTimerRef.current);
     }
     reorderTimerRef.current = setTimeout(() => {
+      reorderTimerRef.current = null;
       void (async () => {
-        await updateSettings({
-          download: new configModels.DownloadConfig({
-            ...download,
-            customCategories: newOrder,
-          }),
-        });
-        setReorderedCategories(null);
+        try {
+          const latestDownload =
+            useSettingsStore.getState().settings?.download || new configModels.DownloadConfig();
+          await updateSettings({
+            download: new configModels.DownloadConfig({
+              ...latestDownload,
+              customCategories: newOrder,
+            }),
+          });
+        } catch (err) {
+          showToast(`保存分类排序失败: ${String(err)}`, 'error');
+        } finally {
+          setReorderedCategories(null);
+        }
       })();
     }, 250);
   };
@@ -1227,48 +1218,26 @@ export function SettingsPanel({
   const handleDeleteCustomCategory = async (index: number) => {
     const list = [...(download.customCategories || [])];
     list.splice(index, 1);
-    await updateSettings({
-      download: new configModels.DownloadConfig({
-        ...download,
-        customCategories: list,
-      }),
-    });
+    await patchDownload({ customCategories: list });
     showToast('已删除自定义分类', 'info');
   };
 
-  const handleUpdateCustomCategory = async (
+  const updateCategory = async (
+    isCustom: boolean,
     index: number,
     updates: Partial<configModels.CategoryConfig>,
   ) => {
-    const list = [...(download.customCategories || [])];
-    list[index] = new configModels.CategoryConfig({
-      ...list[index],
-      ...updates,
-    });
-    await updateSettings({
-      download: new configModels.DownloadConfig({
-        ...download,
-        customCategories: list,
-      }),
-    });
+    const key = isCustom ? 'customCategories' : 'builtinCategories';
+    const list = [...(download[key] || [])];
+    list[index] = new configModels.CategoryConfig({ ...list[index], ...updates });
+    await patchDownload({ [key]: list });
   };
 
-  const handleUpdateBuiltinCategory = async (
+  const handleUpdateCustomCategory = (
     index: number,
     updates: Partial<configModels.CategoryConfig>,
-  ) => {
-    const list = [...(download.builtinCategories || [])];
-    list[index] = new configModels.CategoryConfig({
-      ...list[index],
-      ...updates,
-    });
-    await updateSettings({
-      download: new configModels.DownloadConfig({
-        ...download,
-        builtinCategories: list,
-      }),
-    });
-  };
+  ) => updateCategory(true, index, updates);
+
   const normalizeInputCategoryDir = (raw: string, defaultDir: string): string => {
     let clean = raw.trim();
     if (!clean || clean === '.') return '';
@@ -1309,11 +1278,7 @@ export function SettingsPanel({
       const selected = await SelectDirectory(initialPath);
       if (selected) {
         const relDir = normalizeInputCategoryDir(selected, download.defaultDirectory || '');
-        if (isCustom) {
-          await handleUpdateCustomCategory(index, { directory: relDir });
-        } else {
-          await handleUpdateBuiltinCategory(index, { directory: relDir });
-        }
+        await updateCategory(isCustom, index, { directory: relDir });
         showToast('分类子目录已更新', 'success');
       }
     } catch (err) {
@@ -1332,11 +1297,7 @@ export function SettingsPanel({
     if (!cat || relDir === (cat.directory || '')) {
       return;
     }
-    if (isCustom) {
-      await handleUpdateCustomCategory(index, { directory: relDir });
-    } else {
-      await handleUpdateBuiltinCategory(index, { directory: relDir });
-    }
+    await updateCategory(isCustom, index, { directory: relDir });
     showToast('分类子目录已更新', 'success');
   };
 
@@ -1346,65 +1307,45 @@ export function SettingsPanel({
     const nextExts = (cat.extensions || []).filter(
       (e) => e.toLowerCase() !== extToRemove.toLowerCase(),
     );
-    if (isCustom) {
-      await handleUpdateCustomCategory(index, { extensions: nextExts });
-    } else {
-      await handleUpdateBuiltinCategory(index, { extensions: nextExts });
-    }
+    await updateCategory(isCustom, index, { extensions: nextExts });
   };
 
   const handleCommitNewExtension = async (isCustom: boolean, index: number) => {
-    const cat = isCustom ? download.customCategories?.[index] : download.builtinCategories?.[index];
-    if (!cat) {
-      setAddingExtCatId(null);
-      setNewExtVal('');
-      return;
-    }
-    const parsed = normalizeExtensions(newExtVal);
-    if (parsed.length > 0) {
-      const existingLower = new Set((cat.extensions || []).map((e) => e.toLowerCase()));
-      const validToAdd: string[] = [];
-
-      for (const ext of parsed) {
-        const extLower = ext.toLowerCase();
-        if (existingLower.has(extLower)) {
-          continue;
-        }
-        if (isCustom) {
-          const conflict = (download.customCategories || []).find(
-            (c, cIdx) =>
-              cIdx !== index && (c.extensions || []).some((e) => e.toLowerCase() === extLower),
-          );
-          if (conflict) {
-            showToast(`后缀 .${ext} 已存在于自定义分类【${conflict.name}】中`, 'error', '后缀重复');
-            continue;
-          }
-        } else {
-          const conflict = (download.builtinCategories || []).find(
-            (c, cIdx) =>
-              cIdx !== index && (c.extensions || []).some((e) => e.toLowerCase() === extLower),
-          );
-          if (conflict) {
-            showToast(`后缀 .${ext} 已存在于内置分类【${conflict.name}】中`, 'error', '后缀重复');
-            continue;
-          }
-        }
-        validToAdd.push(ext);
-        existingLower.add(extLower);
-      }
-
-      if (validToAdd.length > 0) {
-        const nextExts = [...(cat.extensions || []), ...validToAdd];
-        if (isCustom) {
-          await handleUpdateCustomCategory(index, { extensions: nextExts });
-        } else {
-          await handleUpdateBuiltinCategory(index, { extensions: nextExts });
-        }
-        showToast(`已添加后缀: ${validToAdd.map((e) => `.${e}`).join(', ')}`, 'success');
-      }
-    }
+    const rawVal = newExtVal;
     setAddingExtCatId(null);
     setNewExtVal('');
+
+    const cat = isCustom ? download.customCategories?.[index] : download.builtinCategories?.[index];
+    if (!cat) return;
+    const parsed = normalizeExtensions(rawVal);
+    if (parsed.length === 0) return;
+
+    const existingLower = new Set((cat.extensions || []).map((e) => e.toLowerCase()));
+    const siblingCats = (isCustom ? download.customCategories : download.builtinCategories) || [];
+    const groupLabel = isCustom ? '自定义分类' : '内置分类';
+    const validToAdd: string[] = [];
+
+    for (const ext of parsed) {
+      const extLower = ext.toLowerCase();
+      if (existingLower.has(extLower)) continue;
+      const conflict = siblingCats.find(
+        (c, cIdx) =>
+          cIdx !== index && (c.extensions || []).some((e) => e.toLowerCase() === extLower),
+      );
+      if (conflict) {
+        showToast(`后缀 .${ext} 已存在于${groupLabel}【${conflict.name}】中`, 'error', '后缀重复');
+        continue;
+      }
+      validToAdd.push(ext);
+      existingLower.add(extLower);
+    }
+
+    if (validToAdd.length > 0) {
+      await updateCategory(isCustom, index, {
+        extensions: [...(cat.extensions || []), ...validToAdd],
+      });
+      showToast(`已添加后缀: ${validToAdd.map((e) => `.${e}`).join(', ')}`, 'success');
+    }
   };
 
   // 每个内置分类单独回滚接管后缀：保存子目录与其他分类都属于用户配置，不在这里改动。
@@ -1664,6 +1605,7 @@ export function SettingsPanel({
                             key={preset.hex}
                             type="button"
                             onClick={() => {
+                              setCustomColor('');
                               void handleAccentChange(preset.hex);
                             }}
                             className={`group relative flex h-7 w-7 items-center justify-center rounded-full border border-black/10 transition-transform hover:scale-110 active:scale-95 dark:border-white/20 ${
@@ -1700,8 +1642,13 @@ export function SettingsPanel({
                         type="color"
                         value={appearance.accentColor || DEFAULT_ACCENT_COLOR}
                         onChange={(e) => {
-                          void handleAccentChange(e.target.value);
-                          setCustomColor(e.target.value);
+                          const nextHex = e.target.value;
+                          setCustomColor(nextHex);
+                          if (accentTimerRef.current) clearTimeout(accentTimerRef.current);
+                          accentTimerRef.current = setTimeout(() => {
+                            accentTimerRef.current = null;
+                            void handleAccentChange(nextHex);
+                          }, 120);
                         }}
                         className="sr-only"
                         tabIndex={-1}
@@ -1832,12 +1779,16 @@ export function SettingsPanel({
                       <Slider
                         min={1}
                         max={32}
-                        value={download.maxConcurrentDownloads || 32}
-                        onChange={(val) => void handleMaxConcurrentChange(val)}
+                        value={maxConcurrentDraft ?? (download.maxConcurrentDownloads || 32)}
+                        onChange={(val) => setMaxConcurrentDraft(val)}
+                        onValueCommit={(val) => {
+                          setMaxConcurrentDraft(null);
+                          void handleMaxConcurrentChange(val);
+                        }}
                       />
                     </div>
                     <span className="flex h-6 w-8 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] font-mono text-xs font-semibold text-[var(--accent)]">
-                      {download.maxConcurrentDownloads}
+                      {maxConcurrentDraft ?? download.maxConcurrentDownloads}
                     </span>
                   </div>
                 </SettingRow>
@@ -1851,12 +1802,16 @@ export function SettingsPanel({
                       <Slider
                         min={1}
                         max={32}
-                        value={download.defaultConnectionsPerTask || 32}
-                        onChange={(val) => void handleDefaultConnChange(val)}
+                        value={defaultConnDraft ?? (download.defaultConnectionsPerTask || 32)}
+                        onChange={(val) => setDefaultConnDraft(val)}
+                        onValueCommit={(val) => {
+                          setDefaultConnDraft(null);
+                          void handleDefaultConnChange(val);
+                        }}
                       />
                     </div>
                     <span className="flex h-6 w-8 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] font-mono text-xs font-semibold text-[var(--accent)]">
-                      {download.defaultConnectionsPerTask}
+                      {defaultConnDraft ?? download.defaultConnectionsPerTask}
                     </span>
                   </div>
                 </SettingRow>
@@ -2085,7 +2040,7 @@ export function SettingsPanel({
                                   disabled={idx === 0}
                                   onClick={() => void handleMoveCustomProxy(idx, 'up')}
                                   title="上移优先级"
-                                  className="rounded p-1 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:pointer-events-none disabled:opacity-30"
+                                  className="rounded p-1 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] disabled:pointer-events-none disabled:opacity-30"
                                 >
                                   <ArrowUp className="h-3.5 w-3.5" />
                                 </button>
@@ -2094,7 +2049,7 @@ export function SettingsPanel({
                                   disabled={idx === customProxyList.length - 1}
                                   onClick={() => void handleMoveCustomProxy(idx, 'down')}
                                   title="下移优先级"
-                                  className="rounded p-1 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:pointer-events-none disabled:opacity-30"
+                                  className="rounded p-1 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] disabled:pointer-events-none disabled:opacity-30"
                                 >
                                   <ArrowDown className="h-3.5 w-3.5" />
                                 </button>
@@ -2261,8 +2216,14 @@ export function SettingsPanel({
                           <button
                             type="button"
                             onClick={() => {
-                              void navigator.clipboard.writeText(apiKey);
-                              showToast('已复制 API 访问密钥到剪贴板', 'success');
+                              void (async () => {
+                                try {
+                                  await navigator.clipboard.writeText(apiKey);
+                                  showToast('已复制 API 访问密钥到剪贴板', 'success');
+                                } catch {
+                                  showToast('复制 API 访问密钥失败', 'error');
+                                }
+                              })();
                             }}
                             className="text-[var(--text-muted)] hover:text-[var(--text-primary)]"
                             title="复制密钥"
@@ -2493,118 +2454,35 @@ export function SettingsPanel({
                             </Button>
                           </div>
 
-                          <div className="flex max-w-md min-w-0 flex-1 items-center justify-end gap-1.5">
-                            <div className="flex flex-1 items-center overflow-hidden rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/40 focus-within:border-[var(--border-focus)]">
-                              <span className="shrink-0 px-2 font-mono text-[11px] text-[var(--text-muted)] select-none">
-                                默认路径 /
+                          <CategoryDirectoryInput
+                            cat={cat}
+                            isCustom={false}
+                            idx={idx}
+                            catDirDrafts={catDirDrafts}
+                            setCatDirDrafts={setCatDirDrafts}
+                            onCommit={handleCommitCategoryDirectory}
+                            onSelect={handleSelectCategoryDirectory}
+                          />
+                        </div>
+
+                        <CategoryExtensionChips
+                          cat={cat}
+                          isCustom={false}
+                          idx={idx}
+                          addingExtCatId={addingExtCatId}
+                          setAddingExtCatId={setAddingExtCatId}
+                          newExtVal={newExtVal}
+                          setNewExtVal={setNewExtVal}
+                          onRemoveExtension={handleRemoveExtension}
+                          onCommitNewExtension={handleCommitNewExtension}
+                          footer={
+                            isFallback ? (
+                              <span className="pl-1 text-[10px] text-[var(--text-muted)]">
+                                未匹配后缀的文件默认归入此目录
                               </span>
-                              <Input
-                                value={
-                                  cat.id in catDirDrafts
-                                    ? catDirDrafts[cat.id]
-                                    : cat.directory || ''
-                                }
-                                onChange={(e) => {
-                                  setCatDirDrafts({ ...catDirDrafts, [cat.id]: e.target.value });
-                                }}
-                                onBlur={() => {
-                                  const val =
-                                    cat.id in catDirDrafts
-                                      ? catDirDrafts[cat.id]
-                                      : cat.directory || '';
-                                  void handleCommitCategoryDirectory(false, idx, val);
-                                  const next = { ...catDirDrafts };
-                                  delete next[cat.id];
-                                  setCatDirDrafts(next);
-                                }}
-                                onKeyDown={(e) => {
-                                  if (e.key === 'Enter') {
-                                    e.preventDefault();
-                                    const val =
-                                      cat.id in catDirDrafts
-                                        ? catDirDrafts[cat.id]
-                                        : cat.directory || '';
-                                    void handleCommitCategoryDirectory(false, idx, val);
-                                    const next = { ...catDirDrafts };
-                                    delete next[cat.id];
-                                    setCatDirDrafts(next);
-                                  }
-                                }}
-                                placeholder="子目录 (留空存入根目录)"
-                                className="h-7 flex-1 border-0 bg-transparent px-1 font-mono text-xs shadow-none focus-visible:ring-0"
-                              />
-                            </div>
-                            <Button
-                              variant="secondary"
-                              size="sm"
-                              onClick={() => void handleSelectCategoryDirectory(false, idx)}
-                              className="h-7 shrink-0 gap-1 px-2 text-xs"
-                            >
-                              <Folder className="h-3 w-3" />
-                              <span>浏览</span>
-                            </Button>
-                          </div>
-                        </div>
-
-                        <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                          {(cat.extensions || []).map((ext) => (
-                            <span
-                              key={ext}
-                              className="group inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-hover)] hover:text-[var(--text-primary)]"
-                            >
-                              <span>.{ext}</span>
-                              <button
-                                type="button"
-                                onClick={() => void handleRemoveExtension(false, idx, ext)}
-                                className="opacity-50 hover:text-red-500 hover:opacity-100"
-                                title={`移除 .${ext}`}
-                              >
-                                <X className="h-3 w-3" />
-                              </button>
-                            </span>
-                          ))}
-
-                          {addingExtCatId === cat.id ? (
-                            <span className="inline-flex items-center rounded-md border border-[var(--accent)] bg-[var(--accent-muted)]/20 px-1.5 py-0.5">
-                              <span className="font-mono text-[11px] text-[var(--accent)]">.</span>
-                              <input
-                                autoFocus
-                                type="text"
-                                value={newExtVal}
-                                onChange={(e) => setNewExtVal(e.target.value)}
-                                onKeyDown={(e) => {
-                                  if (e.key === 'Enter') {
-                                    e.preventDefault();
-                                    void handleCommitNewExtension(false, idx);
-                                  } else if (e.key === 'Escape') {
-                                    setAddingExtCatId(null);
-                                  }
-                                }}
-                                onBlur={() => void handleCommitNewExtension(false, idx)}
-                                placeholder="后缀"
-                                className="w-14 bg-transparent font-mono text-[11px] text-[var(--text-primary)] outline-none"
-                              />
-                            </span>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setAddingExtCatId(cat.id);
-                                setNewExtVal('');
-                              }}
-                              className="inline-flex items-center gap-0.5 rounded-md border border-dashed border-[var(--border-subtle)] px-1.5 py-0.5 text-[11px] text-[var(--text-muted)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
-                            >
-                              <Plus className="h-3 w-3" />
-                              <span>添加</span>
-                            </button>
-                          )}
-
-                          {isFallback && (
-                            <span className="pl-1 text-[10px] text-[var(--text-muted)]">
-                              未匹配后缀的文件默认归入此目录
-                            </span>
-                          )}
-                        </div>
+                            ) : undefined
+                          }
+                        />
                       </div>
                     );
                   })}

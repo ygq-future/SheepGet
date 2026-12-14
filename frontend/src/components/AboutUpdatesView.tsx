@@ -38,16 +38,9 @@ import {
 } from 'lucide-react';
 import { useSettingsStore } from '../stores/settings';
 import { useAppUpdateStore } from '../stores/appUpdate';
-function formatBytes(bytes: number): string {
-  if (bytes <= 0) return '0 B';
-  const units = ['B', 'KB', 'MB', 'GB'];
-  const i = Math.floor(Math.log(bytes) / Math.log(1024));
-  return `${(bytes / Math.pow(1024, i)).toFixed(2)} ${units[i]}`;
-}
+import { formatBytes, formatSpeed } from '../lib/format';
+import { unwrapEventData } from '../lib/utils';
 
-function formatSpeed(bps: number): string {
-  return `${formatBytes(bps)}/s`;
-}
 function formatVersionLabel(raw: string): string {
   if (!raw) return '读取中...';
   if (raw.includes('...') || raw.includes('未')) return raw;
@@ -78,40 +71,40 @@ export function AboutUpdatesView() {
 
   // Load installed app and extension version on mount
   useEffect(() => {
+    let ignore = false;
     void (async () => {
       try {
         const ver = await GetAppVersion();
-        setAppVersion(ver || '未知版本');
+        if (!ignore) setAppVersion(ver || '未知版本');
       } catch {
-        setAppVersion('未知版本');
+        if (!ignore) setAppVersion('未知版本');
       }
     })();
 
     void (async () => {
       try {
         const ver = await GetInstalledExtensionVersion();
-        setInstalledExtVer(ver || '未安装');
+        if (!ignore) setInstalledExtVer(ver || '未安装');
       } catch {
-        setInstalledExtVer('未知版本');
+        if (!ignore) setInstalledExtVer('未知版本');
       }
     })();
+    return () => {
+      ignore = true;
+    };
   }, []);
 
   // Listen for real-time progress events
   useEffect(() => {
     const unlistenApp = Events.On(Event.UpdateAppProgress, (ev: unknown) => {
-      const payload = ev as { data?: DownloadProgress } | DownloadProgress;
-      const progress =
-        'data' in payload && payload.data ? payload.data : (payload as DownloadProgress);
+      const progress = unwrapEventData<DownloadProgress>(ev);
       if (progress && typeof progress.percentage === 'number') {
         setAppProgress(progress);
       }
     });
 
     const unlistenExt = Events.On(Event.UpdateExtensionProgress, (ev: unknown) => {
-      const payload = ev as { data?: DownloadProgress } | DownloadProgress;
-      const progress =
-        'data' in payload && payload.data ? payload.data : (payload as DownloadProgress);
+      const progress = unwrapEventData<DownloadProgress>(ev);
       if (progress && typeof progress.percentage === 'number') {
         setExtProgress(progress);
       }
@@ -234,7 +227,7 @@ export function AboutUpdatesView() {
   return (
     <div className="space-y-6">
       {/* 1. Desktop App Update Card */}
-      <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] p-5 shadow-xs">
+      <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 shadow-xs">
         <div className="flex items-start justify-between gap-4">
           <div className="space-y-1">
             <div className="flex items-center gap-2">
@@ -295,7 +288,7 @@ export function AboutUpdatesView() {
                 </div>
 
                 {appUpdate.releaseNotes && (
-                  <div className="max-h-32 overflow-y-auto rounded border border-[var(--border-subtle)] bg-[var(--bg-card)] p-2.5 font-mono text-[11px] whitespace-pre-wrap text-[var(--text-secondary)]">
+                  <div className="max-h-32 overflow-y-auto rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5 font-mono text-[11px] whitespace-pre-wrap text-[var(--text-secondary)]">
                     {appUpdate.releaseNotes}
                   </div>
                 )}
@@ -372,7 +365,7 @@ export function AboutUpdatesView() {
       </div>
 
       {/* 2. Decoupled Browser Extension Update Card */}
-      <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] p-5 shadow-xs">
+      <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 shadow-xs">
         <div className="flex items-start justify-between gap-4">
           <div className="space-y-1">
             <div className="flex items-center gap-2">
@@ -396,7 +389,12 @@ export function AboutUpdatesView() {
             <Button
               variant="secondary"
               size="sm"
-              onClick={() => void OpenExtensionFolder()}
+              onClick={() =>
+                void OpenExtensionFolder().catch((err) => {
+                  console.error('Failed to open extension folder:', err);
+                  showToast('无法打开扩展目录', 'error');
+                })
+              }
               className="h-8 gap-1 px-2.5 text-xs font-medium"
               title="在系统文件管理器中打开扩展文件夹"
             >

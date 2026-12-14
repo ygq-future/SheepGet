@@ -3,8 +3,10 @@
 package chrome
 
 import (
+	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
+	"sync"
 	"unsafe"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
@@ -13,8 +15,39 @@ import (
 	"sheep-get/internal/config"
 )
 
+type cachedWindowIcons struct {
+	big   w32.HICON
+	small w32.HICON
+}
+
+var (
+	windowIconCacheMu sync.Mutex
+	windowIconCache   = make(map[[32]byte]cachedWindowIcons)
+)
+
+func getOrCreateWindowIcons(icon []byte) cachedWindowIcons {
+	key := sha256.Sum256(icon)
+	windowIconCacheMu.Lock()
+	defer windowIconCacheMu.Unlock()
+	if cached, ok := windowIconCache[key]; ok {
+		return cached
+	}
+	var res cachedWindowIcons
+	if bigIcon, err := createHIconFromICO(icon, 32); err == nil && bigIcon != 0 {
+		res.big = bigIcon
+	}
+	if smallIcon, err := createHIconFromICO(icon, 16); err == nil && smallIcon != 0 {
+		res.small = smallIcon
+	}
+	if res.big != 0 || res.small != 0 {
+		windowIconCache[key] = res
+	}
+	return res
+}
+
 // SetupNativeWindow 为无边框窗口设置原生 Windows 应用程序图标，
 // 确保在开发环境（bun dev）及无 .syso 资源注入时任务栏和 Alt+Tab 稳定显示图标。
+// 图标句柄按内容缓存复用，避免轻量模式下重复创建窗口持续泄漏 GDI HICON 句柄。
 func SetupNativeWindow(window application.Window, icon []byte) {
 	if window == nil || len(icon) == 0 {
 		return
@@ -30,13 +63,14 @@ func SetupNativeWindow(window application.Window, icon []byte) {
 	hwnd := w32.HWND(uintptr(ptr))
 
 	application.InvokeSync(func() {
+		icons := getOrCreateWindowIcons(icon)
 		// ICON_BIG = 1 (任务栏与 Alt+Tab，通常为 32x32 或以上)
-		if bigIcon, err := createHIconFromICO(icon, 32); err == nil && bigIcon != 0 {
-			w32.SendMessage(hwnd, w32.WM_SETICON, 1, uintptr(bigIcon))
+		if icons.big != 0 {
+			w32.SendMessage(hwnd, w32.WM_SETICON, 1, uintptr(icons.big))
 		}
 		// ICON_SMALL = 0 (标题栏与小图标，通常为 16x16)
-		if smallIcon, err := createHIconFromICO(icon, 16); err == nil && smallIcon != 0 {
-			w32.SendMessage(hwnd, w32.WM_SETICON, 0, uintptr(smallIcon))
+		if icons.small != 0 {
+			w32.SendMessage(hwnd, w32.WM_SETICON, 0, uintptr(icons.small))
 		}
 	})
 }

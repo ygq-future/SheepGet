@@ -5,8 +5,24 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
+
+func sameDirPath(a, b string) bool {
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
+}
+
+func isSubPath(parent, child string) bool {
+	rel, err := filepath.Rel(parent, child)
+	if err != nil || rel == "." {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
 
 // MigrateFiles moves all files and folders from srcDir to dstDir.
 // It prioritizes atomic filesystem renaming (os.Rename) for instant near-zero latency
@@ -15,9 +31,18 @@ import (
 func MigrateFiles(srcDir, dstDir string) error {
 	srcClean := filepath.Clean(srcDir)
 	dstClean := filepath.Clean(dstDir)
+	if abs, err := filepath.Abs(srcClean); err == nil {
+		srcClean = abs
+	}
+	if abs, err := filepath.Abs(dstClean); err == nil {
+		dstClean = abs
+	}
 
-	if strings.EqualFold(srcClean, dstClean) {
+	if sameDirPath(srcClean, dstClean) {
 		return nil
+	}
+	if isSubPath(srcClean, dstClean) {
+		return fmt.Errorf("目标目录 %s 不能位于源目录 %s 内部", dstClean, srcClean)
 	}
 
 	srcInfo, err := os.Stat(srcClean)

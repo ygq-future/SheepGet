@@ -29,7 +29,6 @@ import {
 } from '../lib/shortcuts';
 import { addResourceOnce, resolveTabId } from '../lib/tabmedia';
 import {
-  DEFAULT_DOWNLOAD_TARGET_CONFIG,
   getStoredSession,
   getStoredTargetConfig,
   getStoredTargetPort,
@@ -42,7 +41,6 @@ import { injectContentScriptsIntoExistingTabs } from '../lib/reinject';
 import type {
   DesktopStatus,
   DirectClickHandoverMessage,
-  DownloadTargetConfig,
   DownloadTargetType,
   ExtensionMessage,
   HandoverRequest,
@@ -140,6 +138,44 @@ const mediaProbeInFlight = new Map<string, Promise<MediaProbeInfo | null>>();
 // 各自白跑一趟 ensureDesktop；成功的结果进缓存，不经过这里。
 const mediaProbeFailedAt = new Map<string, number>();
 const MEDIA_PROBE_RETRY_COOLDOWN_MS = 60_000;
+const MEDIA_PROBE_FAILED_LIMIT = 200;
+
+async function getCookieHeader(url: string): Promise<string> {
+  try {
+    const cookies = await chrome.cookies.getAll({ url });
+    return cookies.map((c) => `${c.name}=${c.value}`).join('; ');
+  } catch {
+    return '';
+  }
+}
+
+function recordMediaProbeFailure(url: string) {
+  const now = Date.now();
+  if (mediaProbeFailedAt.size >= MEDIA_PROBE_FAILED_LIMIT) {
+    for (const [k, ts] of mediaProbeFailedAt.entries()) {
+      if (
+        now - ts >= MEDIA_PROBE_RETRY_COOLDOWN_MS ||
+        mediaProbeFailedAt.size >= MEDIA_PROBE_FAILED_LIMIT
+      ) {
+        mediaProbeFailedAt.delete(k);
+        if (mediaProbeFailedAt.size < MEDIA_PROBE_FAILED_LIMIT) break;
+      }
+    }
+  }
+  mediaProbeFailedAt.set(url, now);
+}
+
+function recordRecentDirectHandover(url: string) {
+  const now = Date.now();
+  recentDirectHandoverUrls.set(url, now);
+  if (recentDirectHandoverUrls.size > 32) {
+    for (const [u, ts] of recentDirectHandoverUrls.entries()) {
+      if (now - ts > 10_000) {
+        recentDirectHandoverUrls.delete(u);
+      }
+    }
+  }
+}
 
 function cacheMediaProbe(url: string, info: MediaProbeInfo) {
   if (mediaProbeCache.size >= MEDIA_PROBE_CACHE_LIMIT) {
@@ -176,7 +212,7 @@ function probeMediaCached(req: {
         mediaProbeFailedAt.delete(req.url);
         return info;
       }
-      mediaProbeFailedAt.set(req.url, Date.now());
+      recordMediaProbeFailure(req.url);
       return info;
     } finally {
       mediaProbeInFlight.delete(req.url);
@@ -279,7 +315,7 @@ export default defineBackground(() => {
       void (async () => {
         const livePageUrl = await resolvePageUrl(sender.tab?.id);
         sendResponse(
-          await fetchMediaProbe({
+          await probeMediaCached({
             url: msg.url,
             filename: msg.filename,
             mimeType: msg.mimeType,
@@ -796,13 +832,7 @@ async function handleMediaHandover(
     resource,
     tabMediaPool.get(preferredTabId ?? resource.tabId),
   );
-  let cookiesStr = '';
-  try {
-    const cookies = await chrome.cookies.getAll({ url: mainResource.url });
-    cookiesStr = cookies.map((c) => `${c.name}=${c.value}`).join('; ');
-  } catch {
-    // Ignore cookie error
-  }
+  const cookiesStr = await getCookieHeader(mainResource.url);
 
   const livePageUrl = await resolvePageUrl(preferredTabId ?? mainResource.tabId);
   const effectivePageUrl =
@@ -846,15 +876,9 @@ async function handleDirectClickHandover(
   preferredTabId?: number,
 ): Promise<HandoverResponse> {
   const url = msg.url;
-  recentDirectHandoverUrls.set(url, Date.now());
+  recordRecentDirectHandover(url);
 
-  let cookiesStr = '';
-  try {
-    const cookies = await chrome.cookies.getAll({ url });
-    cookiesStr = cookies.map((c) => `${c.name}=${c.value}`).join('; ');
-  } catch {
-    // Cookie access may fail or be restricted
-  }
+  const cookiesStr = await getCookieHeader(url);
 
   const livePageUrl = await resolvePageUrl(preferredTabId);
   const effectivePageUrl =
@@ -892,13 +916,7 @@ async function handleDirectClickHandover(
 
 /** 拉取一份清单的可选清晰度：带 cookies/referer 转发给桌面端解析。 */
 async function fetchHLSVariants(url: string, pageUrl?: string): Promise<HLSVariantsResponse> {
-  let cookiesStr = '';
-  try {
-    const cookies = await chrome.cookies.getAll({ url });
-    cookiesStr = cookies.map((c) => `${c.name}=${c.value}`).join('; ');
-  } catch {
-    // Ignore cookie error
-  }
+  const cookiesStr = await getCookieHeader(url);
 
   const client = await ensureDesktop();
   if (!client) {
@@ -924,13 +942,7 @@ async function fetchMediaProbe(req: {
   totalBytes?: number;
   pageUrl?: string;
 }): Promise<MediaProbeInfo | null> {
-  let cookiesStr = '';
-  try {
-    const cookies = await chrome.cookies.getAll({ url: req.url });
-    cookiesStr = cookies.map((c) => `${c.name}=${c.value}`).join('; ');
-  } catch {
-    // Ignore cookie error
-  }
+  const cookiesStr = await getCookieHeader(req.url);
 
   const client = await ensureDesktop();
   if (!client) return null;
@@ -983,7 +995,22 @@ function desktopStatus(): DesktopStatus {
  * 顺序刻意如此：先用手上已有的会话确认（桌面端没重启时这步就结束，不会反复重建长连接），
  * 失败再通过目标端口与顺延探测池探测最新端口与令牌。
  */
-async function reverifyLink(trigger: string): Promise<DesktopStatus> {
+let reverifyInFlight: Promise<DesktopStatus> | null = null;
+
+function reverifyLink(trigger: string): Promise<DesktopStatus> {
+  if (reverifyInFlight) {
+    return reverifyInFlight;
+  }
+  const run = runReverifyLink(trigger).finally(() => {
+    if (reverifyInFlight === run) {
+      reverifyInFlight = null;
+    }
+  });
+  reverifyInFlight = run;
+  return run;
+}
+
+async function runReverifyLink(trigger: string): Promise<DesktopStatus> {
   if (desktopClient && (await desktopClient.ping(PING_TIMEOUT_MS))) {
     if (linkSession && !eventLink?.isOpen()) {
       // HTTP 通但事件长连接不在了：重新采用同一会话，把配置广播这条通道接回来，
@@ -1227,10 +1254,16 @@ async function dispatchHandover(
     return await sendBrowserDownload(req);
   }
 
-  // 2. 无论默认配置为何，只要 SheepGet 主客户端在线（绝对第一优先级），100% 优先投递给主客户端
-  if (linkOnline && effectiveTarget === 'sheepget') {
-    const resp = await handOverWithRetry(req, timeoutMs, context);
-    if (resp.accepted) return resp;
+  // 2. 主目标为 SheepGet：先用当前在线链路，离线或未连接时通过 ensureDesktop 发现一次，
+  // 若桌面端明确拒绝或超时（rejected / no_response），立即原样返回而不重复投递或误报离线。
+  if (effectiveTarget === 'sheepget') {
+    const client = linkOnline ? desktopClient : await ensureDesktop();
+    if (client) {
+      const resp = await handOverWithRetry(req, timeoutMs, context);
+      if (resp.accepted || resp.failure === 'rejected' || resp.failure === 'no_response') {
+        return resp;
+      }
+    }
   }
 
   // 3. 第二梯队：用户显式配置了 Aria2
@@ -1248,15 +1281,6 @@ async function dispatchHandover(
     const resp = await sendWebhookHandover(req, targetConfig.webhook);
     if (resp.accepted) return resp;
     console.warn('[SheepGet] Webhook failed, falling back to browser download');
-  }
-
-  // 5. 若目标是 sheepget 且在需要时尝试确认客户端
-  if (effectiveTarget === 'sheepget') {
-    const client = await ensureDesktop();
-    if (client) {
-      const resp = await handOverWithRetry(req, timeoutMs, context);
-      if (resp.accepted) return resp;
-    }
   }
 
   // 6. 第三梯队：终极兜底
@@ -1396,9 +1420,9 @@ async function handleDownloadIntercept(item: chrome.downloads.DownloadItem) {
   const hostPageUrl =
     activePageUrl || (isValidWebPageUrl(item.referrer) ? item.referrer : undefined);
 
-  currentKeyMask |= await queryPageKeyMask();
+  const polledKeyMask = currentKeyMask | (await queryPageKeyMask());
   const effectiveKeyMask = resolveEffectiveKeyMask(
-    currentKeyMask,
+    polledKeyMask,
     recentReleaseMask,
     recentReleaseTime,
     recentShortcutClicks,
@@ -1424,14 +1448,7 @@ async function handleDownloadIntercept(item: chrome.downloads.DownloadItem) {
   // 判定接管后第一时间调用 pauseDownload 将原生下载原位冻结
   const paused = await pauseDownload(item.id);
   try {
-    // Gather cookies if available
-    let cookiesStr = '';
-    try {
-      const cookies = await chrome.cookies.getAll({ url });
-      cookiesStr = cookies.map((c) => `${c.name}=${c.value}`).join('; ');
-    } catch {
-      // Cookie access may fail or be restricted
-    }
+    const cookiesStr = await getCookieHeader(url);
 
     const effectivePageUrl =
       activePageUrl || (isValidWebPageUrl(item.referrer) ? item.referrer : undefined);

@@ -1,12 +1,15 @@
 package media
 
 import (
+	"bufio"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 )
+
+const sampleStoreWriteBufSize = 256 * 1024
 
 // sampleStore 把样本负载落到处理期的临时文件里，成品封装时再按偏移读回。
 //
@@ -15,6 +18,7 @@ import (
 // 与媒体大小无关，只与单个分片有关。
 type sampleStore struct {
 	file *os.File
+	bw   *bufio.Writer
 	size int64
 }
 
@@ -29,18 +33,29 @@ func newSampleStore(workDir string) (*sampleStore, error) {
 	if err != nil {
 		return nil, fmt.Errorf("无法创建样本临时文件: %w", err)
 	}
-	return &sampleStore{file: file}, nil
+	return &sampleStore{
+		file: file,
+		bw:   bufio.NewWriterSize(file, sampleStoreWriteBufSize),
+	}, nil
 }
 
-// append 追加一段负载，返回它的偏移与长度。
+// append 追加一段负载，返回它的偏移与长度。顺序写入经过 256KB 缓冲，避免逐样本 syscall。
 func (s *sampleStore) append(payload []byte) (int64, int, error) {
 	offset := s.size
-	n, err := s.file.WriteAt(payload, offset)
+	n, err := s.bw.Write(payload)
 	if err != nil {
 		return 0, 0, err
 	}
 	s.size += int64(n)
 	return offset, n, nil
+}
+
+// flush 在按偏移读回样本前把写缓冲全部落到操作系统页缓存。
+func (s *sampleStore) flush() error {
+	if s == nil || s.bw == nil {
+		return nil
+	}
+	return s.bw.Flush()
 }
 
 // reader 返回按偏移读回负载的函数；封装阶段逐个样本调用它。
@@ -73,7 +88,10 @@ func sniffContainer(path string) (containerKind, error) {
 	defer func() { _ = file.Close() }()
 
 	head := make([]byte, tsPacketSize+1)
-	n, _ := io.ReadFull(file, head)
+	n, readErr := io.ReadFull(file, head)
+	if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+		return containerUnknown, readErr
+	}
 
 	// MPEG-TS：0x47 同步字节，且 188 字节的包长处仍是 0x47。
 	if n >= 1 && head[0] == 0x47 && (n < tsPacketSize+1 || head[tsPacketSize] == 0x47) {

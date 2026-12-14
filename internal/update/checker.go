@@ -9,18 +9,21 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"sheep-get/internal/sys"
 )
 
 const (
-	DefaultGitHubRepo = "ygq-future/SheepGet"
-	DefaultTimeout    = 30 * time.Second
+	DefaultGitHubRepo     = "ygq-future/SheepGet"
+	DefaultTimeout        = 30 * time.Second
+	maxReleasePayloadSize = 4 << 20 // 4 MiB
 )
 
 // Checker checks for updates from GitHub Releases using REST API with HTML fallback and multi-proxy resilience.
 type Checker struct {
+	mu          sync.RWMutex
 	repoURL     string
 	htmlBaseURL string
 	repo        string
@@ -51,13 +54,6 @@ func WithHTMLBaseURL(urlStr string) CheckerOption {
 func WithRepo(repo string) CheckerOption {
 	return func(c *Checker) {
 		c.repo = repo
-	}
-}
-
-// WithHTTPClient sets a custom base HTTP client.
-func WithHTTPClient(client *http.Client) CheckerOption {
-	return func(c *Checker) {
-		c.httpClient = client
 	}
 }
 
@@ -96,11 +92,15 @@ func NewChecker(opts ...CheckerOption) *Checker {
 
 // ActiveNode returns the node (proxy URL or "direct") that successfully performed the last update check.
 func (c *Checker) ActiveNode() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	return c.activeNode
 }
 
 // ProxyChain returns the current candidate chain of proxy nodes.
 func (c *Checker) ProxyChain() []string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	return append([]string(nil), c.proxyChain...)
 }
 
@@ -150,22 +150,28 @@ func sliceContains(slice []string, val string) bool {
 // ConfigureProxy updates the proxy settings and establishes the candidate proxy fallback chain.
 func (c *Checker) ConfigureProxy(mode string, customAddrs ...string) error {
 	chain := BuildCandidateChain(mode, customAddrs...)
-	c.proxyChain = chain
 
 	// Initialize the primary httpClient using the first candidate in the chain
 	firstNode := "direct"
 	if len(chain) > 0 {
 		firstNode = chain[0]
 	}
-	client, err := c.clientForNode(firstNode)
+	client, _, err := newClientForNode(firstNode, c.timeout)
 	if err != nil {
 		return err
 	}
+	c.mu.Lock()
+	oldClient := c.httpClient
+	c.proxyChain = chain
 	c.httpClient = client
+	c.mu.Unlock()
+	if oldClient != nil {
+		oldClient.CloseIdleConnections()
+	}
 	return nil
 }
 
-func (c *Checker) clientForNode(node string) (*http.Client, error) {
+func newClientForNode(node string, timeout time.Duration) (*http.Client, *http.Transport, error) {
 	var transport *http.Transport
 	var err error
 
@@ -179,43 +185,49 @@ func (c *Checker) clientForNode(node string) (*http.Client, error) {
 	}
 
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	return &http.Client{
 		Transport: transport,
-		Timeout:   c.timeout,
-	}, nil
+		Timeout:   timeout,
+	}, transport, nil
 }
 
 // FetchReleases fetches the latest releases from GitHub.
 // It iterates through the candidate proxy chain, attempting GitHub REST API first,
 // and transparently falls back to zero-quota HTML inspection upon encountering HTTP 403 (Rate Limit).
 func (c *Checker) FetchReleases(ctx context.Context) ([]GitHubRelease, error) {
-	candidates := c.proxyChain
+	c.mu.RLock()
+	candidates := append([]string(nil), c.proxyChain...)
+	fallbackClient := c.httpClient
+	c.mu.RUnlock()
+
 	if len(candidates) == 0 {
-		// Single client mode (e.g. testing with WithHTTPClient without proxy chain)
-		return c.fetchWithClient(ctx, c.httpClient)
+		return c.fetchWithClient(ctx, fallbackClient)
 	}
 
-	var errors []string
+	var errs []string
 	for _, node := range candidates {
-		client, err := c.clientForNode(node)
+		client, transport, err := newClientForNode(node, c.timeout)
 		if err != nil {
-			errors = append(errors, fmt.Sprintf("[%s] build client failed: %v", node, err))
+			errs = append(errs, fmt.Sprintf("[%s] build client failed: %v", node, err))
 			continue
 		}
 
 		releases, err := c.fetchWithClient(ctx, client)
+		transport.CloseIdleConnections()
 		if err == nil && len(releases) > 0 {
+			c.mu.Lock()
 			c.activeNode = node
+			c.mu.Unlock()
 			return releases, nil
 		}
 
-		errors = append(errors, fmt.Sprintf("[%s] %v", node, err))
+		errs = append(errs, fmt.Sprintf("[%s] %v", node, err))
 	}
 
-	return nil, fmt.Errorf("all proxy candidates failed: %s", strings.Join(errors, "; "))
+	return nil, fmt.Errorf("all proxy candidates failed: %s", strings.Join(errs, "; "))
 }
 
 func (c *Checker) fetchWithClient(ctx context.Context, client *http.Client) ([]GitHubRelease, error) {
@@ -246,7 +258,7 @@ func (c *Checker) fetchWithClient(ctx context.Context, client *http.Client) ([]G
 		return nil, fmt.Errorf("unexpected status code: %d %s", resp.StatusCode, resp.Status)
 	}
 
-	data, err := io.ReadAll(resp.Body)
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxReleasePayloadSize))
 	if err != nil {
 		return nil, fmt.Errorf("read response body failed: %w", err)
 	}
@@ -269,18 +281,6 @@ func (c *Checker) fetchWithClient(ctx context.Context, client *http.Client) ([]G
 		return nil, fmt.Errorf("decode single release failed: %w", err)
 	}
 	return []GitHubRelease{single}, nil
-}
-
-// FetchLatestRelease returns the most recent release from FetchReleases.
-func (c *Checker) FetchLatestRelease(ctx context.Context) (*GitHubRelease, error) {
-	releases, err := c.FetchReleases(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if len(releases) == 0 {
-		return nil, fmt.Errorf("no releases found")
-	}
-	return &releases[0], nil
 }
 
 // CheckAppUpdate compares currentVersion with the latest release and matches the suitable asset.
@@ -434,7 +434,14 @@ func createTransport(mode, customAddr string) (*http.Transport, error) {
 		proxyFunc = nil
 	}
 
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		tr := base.Clone()
+		tr.Proxy = proxyFunc
+		return tr, nil
+	}
 	return &http.Transport{
-		Proxy: proxyFunc,
+		Proxy:               proxyFunc,
+		IdleConnTimeout:     30 * time.Second,
+		TLSHandshakeTimeout: 10 * time.Second,
 	}, nil
 }

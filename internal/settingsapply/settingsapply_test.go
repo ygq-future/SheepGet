@@ -523,3 +523,38 @@ func TestTakeoverSyncTranslatesSettings(t *testing.T) {
 		t.Fatal("nil settings must translate to an empty sync payload")
 	}
 }
+
+// 改写分类后缀（例如重置内置分类）后，Applier 持有的上一份快照不能被就地污染，
+// 否则 sameTakeover 会误判无变化而静默跳过向扩展广播接管规则。
+func TestResetBuiltinCategoryExtensionsBroadcastsTakeover(t *testing.T) {
+	s := newSubsystems(initial())
+	applier := newApplier(t, s)
+
+	st := s.store.Get()
+	st.Download.BuiltinCategories[0].Extensions = []string{"customext"}
+	if _, err := applier.Update(st); err != nil {
+		t.Fatalf("initial extension update failed: %v", err)
+	}
+	s.rec.drain()
+
+	cur := s.store.Get()
+	updatedDownload, changed := cur.Download.ResetBuiltinCategoryExtensions(cur.Download.BuiltinCategories[0].ID)
+	if !changed {
+		t.Fatal("expected ResetBuiltinCategoryExtensions to report changed=true")
+	}
+	cur.Download = updatedDownload
+	if _, err := applier.Update(cur); err != nil {
+		t.Fatalf("reset extension update failed: %v", err)
+	}
+	calls := s.rec.drain()
+	broadcasted := false
+	for _, c := range calls {
+		if strings.HasPrefix(c, "server.takeover=") {
+			broadcasted = true
+			break
+		}
+	}
+	if !broadcasted {
+		t.Fatalf("expected server.takeover broadcast after ResetBuiltinCategoryExtensions, got %v", calls)
+	}
+}

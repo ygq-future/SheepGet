@@ -287,4 +287,6 @@ type TaskStore interface {
 	Get(ctx context.Context, id string) (*Task, error)
 	List(ctx context.Context) ([]*Task, error)
 	Delete(ctx context.Context, id string) error
+	// DeleteMany 批量删除任务并只做一次写盘，用于批量清理。
+	DeleteMany(ctx context.Context, ids []string) error
 }

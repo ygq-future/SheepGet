@@ -284,7 +284,7 @@ func (a *Applier) applyLocked(next *config.Settings) error {
 		a.deps.Skill.Sync(a.skillPort(*next), next.General.APIKey)
 	}
 
-	a.applied = *next
+	a.applied = next.Clone()
 	a.primed = true
 	return nil
 }

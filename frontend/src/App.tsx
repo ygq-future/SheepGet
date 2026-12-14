@@ -34,7 +34,7 @@ import {
   ArrowUpCircle,
 } from 'lucide-react';
 import logoUrl from './assets/images/logo-universal.png';
-import { useSettingsStore, initSettingsListener } from './stores/settings';
+import { useSettingsStore } from './stores/settings';
 import { useAppUpdateStore, initAppUpdateListener } from './stores/appUpdate';
 import { ToastContainer, showToast } from './components/ui/Toast';
 import { Select } from './components/ui/Select';
@@ -105,16 +105,21 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    void GetServerStatus().then((st) => {
-      if (st) {
-        setServerStatus({
-          running: Boolean(st.running),
-          port: st.port || Ports.DefaultServer,
-          connectedCount: st.connectedCount || 0,
-          error: st.error,
-        });
-      }
-    });
+    let ignore = false;
+    void GetServerStatus()
+      .then((st) => {
+        if (!ignore && st) {
+          setServerStatus({
+            running: Boolean(st.running),
+            port: st.port || Ports.DefaultServer,
+            connectedCount: st.connectedCount || 0,
+            error: st.error,
+          });
+        }
+      })
+      .catch((err) => {
+        console.error('Failed to get server status:', err);
+      });
 
     const unsubscribeServer = Events.On(Event.ServerStatusChanged, (e) => {
       const data = unwrapEventData<ServerStatusState>(e.data);
@@ -129,6 +134,7 @@ export function App() {
     });
 
     return () => {
+      ignore = true;
       unsubscribeServer();
     };
   }, []);
@@ -140,11 +146,9 @@ export function App() {
     }
   }, [sidebarCollapsed]);
 
-  const { settings, loadSettings } = useSettingsStore();
+  const { settings } = useSettingsStore();
 
   useEffect(() => {
-    void loadSettings();
-    const unlistenSettings = initSettingsListener();
     let ignore = false;
     void (async () => {
       try {
@@ -184,9 +188,8 @@ export function App() {
       unsubscribe();
       unsubscribeDeleted();
       unsubscribeOpenSettings();
-      unlistenSettings();
     };
-  }, [loadSettings]);
+  }, []);
 
   const categoryOptions = useMemo(() => {
     const opts: { value: string; label: string }[] = [];
@@ -287,10 +290,26 @@ export function App() {
     orderedTaskIdsRef.current = filteredTasks.map((t) => t.id);
   }, [filteredTasks]);
 
-  // Selection model: Exclusive Single Selection by default, Shift for range, Ctrl/Cmd for toggle
+  const selectionStateRef = useRef({
+    selectedTaskIds,
+    selectionAnchor,
+    baseSelectedIds,
+  });
+  useEffect(() => {
+    selectionStateRef.current = { selectedTaskIds, selectionAnchor, baseSelectedIds };
+  }, [selectedTaskIds, selectionAnchor, baseSelectedIds]);
+
+  // Selection model: Exclusive Single Selection by default, Shift for range, Ctrl/Cmd for toggle.
+  // Reading selection via ref keeps this callback referentially stable across selection changes so
+  // React.memo on unselected TaskItem rows is never busted.
   const handleToggleSelect = useCallback(
     (id: string, modifiers: { ctrlKey: boolean; shiftKey: boolean; forceSelect?: boolean }) => {
       const orderedIds = orderedTaskIdsRef.current;
+      const {
+        selectedTaskIds: curSelected,
+        selectionAnchor: curAnchor,
+        baseSelectedIds: curBase,
+      } = selectionStateRef.current;
       // 0. Force Select (e.g. on double-click open progress)
       if (modifiers.forceSelect) {
         const next = new Set([id]);
@@ -301,16 +320,16 @@ export function App() {
       }
       // 1. Shift key pressed: continuous range selection based on anchor
       if (modifiers.shiftKey) {
-        const anchorId = selectionAnchor || id;
+        const anchorId = curAnchor || id;
         const anchorIdx = orderedIds.indexOf(anchorId);
         const currIdx = orderedIds.indexOf(id);
         if (anchorIdx !== -1 && currIdx !== -1) {
           const start = Math.min(anchorIdx, currIdx);
           const end = Math.max(anchorIdx, currIdx);
           const rangeIds = new Set(orderedIds.slice(start, end + 1));
-          const next = new Set([...baseSelectedIds, ...rangeIds]);
+          const next = new Set([...curBase, ...rangeIds]);
           setSelectedTaskIds(next);
-          if (!selectionAnchor) {
+          if (!curAnchor) {
             setSelectionAnchor(id);
           }
           return;
@@ -319,7 +338,7 @@ export function App() {
 
       // 2. Ctrl / Cmd key pressed: non-continuous discrete toggle selection
       if (modifiers.ctrlKey) {
-        const next = new Set(selectedTaskIds);
+        const next = new Set(curSelected);
         if (next.has(id)) {
           next.delete(id);
         } else {
@@ -332,7 +351,7 @@ export function App() {
       }
 
       // 3. Normal single click: if already exclusively selected, deselect it; otherwise select it exclusively
-      if (selectedTaskIds.size === 1 && selectedTaskIds.has(id)) {
+      if (curSelected.size === 1 && curSelected.has(id)) {
         setSelectedTaskIds(new Set());
         setSelectionAnchor(null);
         setBaseSelectedIds(new Set());
@@ -344,7 +363,7 @@ export function App() {
       setSelectionAnchor(id);
       setBaseSelectedIds(next);
     },
-    [selectionAnchor, baseSelectedIds, selectedTaskIds],
+    [],
   );
 
   const handleToggleSelectAll = () => {
@@ -385,10 +404,9 @@ export function App() {
     if (selectedTaskIds.size > 0) {
       const ids = Array.from(selectedTaskIds);
       void ShowProgressWindow(ids[0]);
-      ids.forEach((id) => {
-        void Events.Emit(Event.ProgressFocusCompleted, id);
-        void Events.Emit(Event.ProgressFocusTask, id);
-      });
+      for (let i = 1; i < ids.length; i++) {
+        void Events.Emit(Event.ProgressFocusTask, ids[i]);
+      }
       return;
     }
 
@@ -436,7 +454,12 @@ export function App() {
 
   const handleOpenFolder = useCallback((folderPath: string) => {
     void (async () => {
-      await OpenFolder(folderPath);
+      try {
+        await OpenFolder(folderPath);
+      } catch (err) {
+        console.error('Failed to open folder:', err);
+        showToast('无法打开目标文件夹', 'error');
+      }
     })();
   }, []);
 
@@ -452,12 +475,17 @@ export function App() {
     }
   };
 
-  const counts = {
-    total: tasks.length,
-    paused: tasks.filter((t) => t.status === task.Status.StatusPaused).length,
-    completed: tasks.filter((t) => t.status === task.Status.StatusCompleted).length,
-    error: tasks.filter((t) => t.status === task.Status.StatusError).length,
-  };
+  const counts = useMemo(() => {
+    let paused = 0;
+    let completed = 0;
+    let error = 0;
+    for (const t of tasks) {
+      if (t.status === task.Status.StatusPaused) paused++;
+      else if (t.status === task.Status.StatusCompleted) completed++;
+      else if (t.status === task.Status.StatusError) error++;
+    }
+    return { total: tasks.length, paused, completed, error };
+  }, [tasks]);
 
   const navItems = [
     {

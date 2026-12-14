@@ -214,3 +214,36 @@ func TestFileTaskStore_CategoryIDPersistenceAndClone(t *testing.T) {
 		t.Errorf("expected CategoryID %q, got %q", "builtin-video", reloaded.CategoryID)
 	}
 }
+
+func TestFileTaskStore_DeleteMany(t *testing.T) {
+	storeFile := filepath.Join(t.TempDir(), "tasks.json")
+	store, err := task.NewFileTaskStore(storeFile)
+	if err != nil {
+		t.Fatalf("failed to create store: %v", err)
+	}
+	ctx := context.Background()
+	now := time.Now()
+	if err := store.SaveMany(ctx, []*task.Task{
+		{ID: "t1", URL: "https://example.com/1", Filename: "1.bin", Status: task.StatusCompleted, CreatedAt: now, UpdatedAt: now},
+		{ID: "t2", URL: "https://example.com/2", Filename: "2.bin", Status: task.StatusCompleted, CreatedAt: now, UpdatedAt: now},
+		{ID: "t3", URL: "https://example.com/3", Filename: "3.bin", Status: task.StatusCompleted, CreatedAt: now, UpdatedAt: now},
+	}); err != nil {
+		t.Fatalf("SaveMany failed: %v", err)
+	}
+
+	if err := store.DeleteMany(ctx, []string{"t1", "t3", "missing"}); err != nil {
+		t.Fatalf("DeleteMany failed: %v", err)
+	}
+
+	reloaded, err := task.NewFileTaskStore(storeFile)
+	if err != nil {
+		t.Fatalf("reload failed: %v", err)
+	}
+	list, err := reloaded.List(ctx)
+	if err != nil {
+		t.Fatalf("List failed: %v", err)
+	}
+	if len(list) != 1 || list[0].ID != "t2" {
+		t.Fatalf("expected only t2 remaining, got %+v", list)
+	}
+}

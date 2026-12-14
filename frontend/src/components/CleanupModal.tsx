@@ -11,7 +11,7 @@ import {
   HardDrive,
   AlertTriangle,
 } from 'lucide-react';
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { Checkbox } from './ui/Checkbox';
 import { Select } from './ui/Select';
 import { Button } from './ui/Button';
@@ -41,8 +41,10 @@ export function CleanupModal({ open, onOpenChange, onCleanupFinished }: CleanupM
   const [scanResult, setScanResult] = useState<CleanupScanResult | null>(null);
   const [isScanning, setIsScanning] = useState(false);
   const [isCleaning, setIsCleaning] = useState(false);
+  const scanSeqRef = useRef(0);
 
   const scanWithConfig = useCallback(async (targetConfig: CleanupConfigState) => {
+    const seq = ++scanSeqRef.current;
     setIsScanning(true);
     try {
       const opts = new CleanupScanOptions({
@@ -56,17 +58,22 @@ export function CleanupModal({ open, onOpenChange, onCleanupFinished }: CleanupM
         checkOldLogs: targetConfig.oldLogsEnabled,
       });
       const result = await ScanCleanup(opts);
+      if (seq !== scanSeqRef.current) return;
       setScanResult(result);
     } catch (err) {
+      if (seq !== scanSeqRef.current) return;
       console.error('Scan cleanup failed:', err);
       showToast('扫描可清理项目失败', 'error');
     } finally {
-      setIsScanning(false);
+      if (seq === scanSeqRef.current) {
+        setIsScanning(false);
+      }
     }
   }, []);
 
   useEffect(() => {
     if (!open) {
+      scanSeqRef.current += 1;
       return;
     }
     let ignore = false;
@@ -78,6 +85,7 @@ export function CleanupModal({ open, onOpenChange, onCleanupFinished }: CleanupM
 
     return () => {
       ignore = true;
+      scanSeqRef.current += 1;
       clearTimeout(timer);
     };
   }, [open, config, scanWithConfig]);
@@ -145,7 +153,7 @@ export function CleanupModal({ open, onOpenChange, onCleanupFinished }: CleanupM
             <Dialog.Close asChild>
               <button
                 type="button"
-                className="rounded-lg p-1 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)]"
+                className="rounded-lg p-1 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
               >
                 <X className="h-4 w-4" />
               </button>
@@ -155,7 +163,7 @@ export function CleanupModal({ open, onOpenChange, onCleanupFinished }: CleanupM
           {/* Form Options Body - Scrollable with safe gap */}
           <div className="mt-3.5 min-h-0 flex-1 space-y-2.5 overflow-y-auto pr-1">
             {/* Section 1: Older Tasks */}
-            <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-muted)]/30 p-3 transition-colors">
+            <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/30 p-3 transition-colors">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <Checkbox
@@ -237,7 +245,7 @@ export function CleanupModal({ open, onOpenChange, onCleanupFinished }: CleanupM
             </div>
 
             {/* Section 2: Duplicates */}
-            <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-muted)]/30 p-3 transition-colors">
+            <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/30 p-3 transition-colors">
               <div className="flex items-start justify-between gap-2">
                 <div className="flex items-start gap-2">
                   <Checkbox
@@ -291,7 +299,7 @@ export function CleanupModal({ open, onOpenChange, onCleanupFinished }: CleanupM
             </div>
 
             {/* Section 3: Missing Files */}
-            <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-muted)]/30 p-3 transition-colors">
+            <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/30 p-3 transition-colors">
               <div className="flex items-start justify-between gap-2">
                 <div className="flex items-start gap-2">
                   <Checkbox
@@ -335,7 +343,7 @@ export function CleanupModal({ open, onOpenChange, onCleanupFinished }: CleanupM
             </div>
 
             {/* Section 4: Old Log Files */}
-            <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-muted)]/30 p-3 transition-colors">
+            <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/30 p-3 transition-colors">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <Checkbox
@@ -391,7 +399,7 @@ export function CleanupModal({ open, onOpenChange, onCleanupFinished }: CleanupM
             </div>
 
             {/* Disk space & safety banner */}
-            <div className="mt-3 flex items-center justify-between rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-muted)]/60 px-3 py-2 text-xs">
+            <div className="mt-3 flex items-center justify-between rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/60 px-3 py-2 text-xs">
               <div className="flex items-center gap-1.5 text-[var(--text-secondary)]">
                 <HardDrive className="h-3.5 w-3.5 text-[var(--text-muted)]" />
                 <span>预计清理：</span>

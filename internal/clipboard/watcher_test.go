@@ -231,3 +231,50 @@ func TestWatcher_StartStopAndSettingsUpdate(t *testing.T) {
 		t.Fatalf("expected watcher stopped after setting disabled")
 	}
 }
+
+type blockingReader struct {
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (r *blockingReader) Text() (string, bool) {
+	close(r.entered)
+	<-r.release
+	return "https://download.example.com/archive.zip", true
+}
+
+func TestWatcher_StopDoesNotDeadlockWhileReaderBlocks(t *testing.T) {
+	st := config.DefaultSettings(t.TempDir(), t.TempDir())
+	st.Clipboard.Enabled = true
+	reader := &blockingReader{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+
+	w := clipboard.NewWatcher(reader, func() config.Settings { return st }, func(string) {})
+	w.SetSequenceSupport(false)
+
+	checkDone := make(chan struct{})
+	go func() {
+		defer close(checkDone)
+		w.CheckOnce()
+	}()
+
+	<-reader.entered
+
+	stopDone := make(chan struct{})
+	go func() {
+		defer close(stopDone)
+		w.Stop()
+	}()
+
+	select {
+	case <-stopDone:
+	case <-time.After(1 * time.Second):
+		close(reader.release)
+		t.Fatal("Watcher.Stop deadlocked while reader.Text() was blocked")
+	}
+
+	close(reader.release)
+	<-checkDone
+}

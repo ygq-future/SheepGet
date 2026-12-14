@@ -88,10 +88,6 @@ func (m *Manager) newHLSFetcherForTask(t *task.Task, creds credentials.RequestCr
 	}
 	if len(targets) > 0 {
 		f.WithFallbackChain(targets, func(chosen hls.FallbackTarget) {
-			if t != nil {
-				t.DirectTransfer = chosen.DirectTransfer
-				t.ProxyAddr = chosen.ProxyAddr
-			}
 			if chosen.DirectTransfer {
 				m.log().Info("hls fetcher switched to direct connection fallback")
 			} else {
@@ -399,14 +395,16 @@ func (m *Manager) runHLSTransfer(ctx context.Context, t *task.Task, sink Transfe
 		offset += len(pl.Segments)
 		var streamLive int64
 		part, dlErr := f.DownloadWithPrefix(ctx, pl, dir, stream.prefix, concurrency, func(p hls.Progress) {
-			// 回调只带自上次以来的完成增量，并进任务数组是 O(1) 的；每个分片都复制整张状态的话，
-			// 数千分片的清单会产生平方级的分配。切片头本身不再替换。
-			for _, idx := range p.CompletedIndices {
-				segmentProgress[base+idx] = 1
-			}
 			copy(segmentProgress[base:base+len(p.SegmentRatios)], p.SegmentRatios)
 			t.SegmentsTotal = totalSegments
 			t.SegmentsDone = segmentsDone + p.Completed
+			if f.UsedFallback() {
+				t.DirectTransfer = true
+				t.ProxyAddr = ""
+			} else if addr := f.SwitchedProxyAddr(); addr != "" {
+				t.DirectTransfer = false
+				t.ProxyAddr = addr
+			}
 			if p.Downloaded > streamLive {
 				streamLive = p.Downloaded
 				if cumulative := streamBase + streamLive; cumulative > reported {
@@ -418,6 +416,13 @@ func (m *Manager) runHLSTransfer(ctx context.Context, t *task.Task, sink Transfe
 			// 汇报——分片计数在变，界面靠它显示「分片 N/M」。
 			publishProgress(t, reported, sink)
 		})
+		if f.UsedFallback() {
+			t.DirectTransfer = true
+			t.ProxyAddr = ""
+		} else if addr := f.SwitchedProxyAddr(); addr != "" {
+			t.DirectTransfer = false
+			t.ProxyAddr = addr
+		}
 		segmentsDone += len(pl.Segments)
 		streamBase += streamLive
 		if part != nil {

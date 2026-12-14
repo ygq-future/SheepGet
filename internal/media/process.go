@@ -317,6 +317,9 @@ func (t *track) deriveVideoDurations() {
 // write 把累积的轨道写成一份渐进式 MP4（ftyp + moov + mdat），
 // 先写临时文件再改名，半成品不会被当成已完成的成品。
 func (a *accumulator) write(output string) error {
+	if err := a.store.flush(); err != nil {
+		return fmt.Errorf("刷新样本缓冲失败: %w", err)
+	}
 	presentation := &pmp4.Presentation{}
 	for i, t := range a.tracks {
 		mt := &pmp4.Track{
@@ -324,6 +327,7 @@ func (a *accumulator) write(output string) error {
 			TimeScale:  t.timeScale,
 			TimeOffset: int32(t.offset),
 			Codec:      t.mp4Codec,
+			Samples:    make([]*pmp4.Sample, 0, len(t.samples)),
 		}
 		for _, s := range t.samples {
 			mt.Samples = append(mt.Samples, &pmp4.Sample{

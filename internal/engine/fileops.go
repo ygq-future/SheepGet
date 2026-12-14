@@ -288,7 +288,7 @@ func (m *Manager) RemoveTaskFiles(t *task.Task) {
 	if partPath := m.GetPartPath(t); partPath != filepath.Join(t.Directory, t.Filename+".sheepget") {
 		_ = os.Remove(partPath)
 	}
-	if t.IsHLS() {
+	if t.IsHLS() || t.IsPairedMedia() {
 		m.removeSegmentDir(t)
 	}
 	if t.IsBundle() {

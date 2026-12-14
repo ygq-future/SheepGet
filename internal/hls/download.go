@@ -109,10 +109,10 @@ func drainAndClose(body io.ReadCloser) {
 	_ = body.Close()
 }
 
-// isStaleKeepAliveError 识别长周期 HLS 传输中复用空闲 Keep-Alive 连接时对端恰好关闭连接产生的瞬态错误
+// IsStaleKeepAliveError 识别长周期 HTTP/HLS 传输中复用空闲 Keep-Alive 连接时对端恰好关闭连接产生的瞬态错误
 // （如 EOF、connection reset by peer、broken pipe、server closed idle connection）。
 // 遇到此类半开连接错误时，驱逐连接池中的陈旧空闲连接并立即自愈重发请求，避免消耗分片重试配额。
-func isStaleKeepAliveError(err error) bool {
+func IsStaleKeepAliveError(err error) bool {
 	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrStalled) {
 		return false
 	}
@@ -340,6 +340,13 @@ type FallbackTarget struct {
 // 这类失败发生在 doWithFallback 返回之后，由分片重试循环带着响应所属的 targetGen 回来
 // 调用 failoverFromBodyFailure，走同一条回退链——否则 8 个 worker 会在同一个坏代理上
 // 把重试次数耗尽，备用的代理与直连永远不会被尝试。
+type keyFetchCall struct {
+	done chan struct{}
+	key  []byte
+	gen  uint64
+	err  error
+}
+
 type Fetcher struct {
 	client          *http.Client
 	fallbackTargets []FallbackTarget
@@ -351,6 +358,7 @@ type Fetcher struct {
 	userAgt         string
 	mu              sync.Mutex
 	keys            map[string][]byte
+	keyInFlight     map[string]*keyFetchCall
 	limiter         *ratelimit.Limiter
 }
 
@@ -361,11 +369,12 @@ func NewFetcher(client *http.Client, creds credentials.RequestCredentials) *Fetc
 		client = http.DefaultClient
 	}
 	return &Fetcher{
-		client:    client,
-		targetGen: 1,
-		creds:     creds,
-		userAgt:   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-		keys:      make(map[string][]byte),
+		client:      client,
+		targetGen:   1,
+		creds:       creds,
+		userAgt:     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+		keys:        make(map[string][]byte),
+		keyInFlight: make(map[string]*keyFetchCall),
 	}
 }
 
@@ -461,7 +470,7 @@ func (f *Fetcher) doWithFallbackTracked(ctx context.Context, buildReq func() (*h
 	resp, err := client.Do(req)
 	// P2-2: 若因复用连接池中的半开/空闲过期连接（对端已关闭 Keep-Alive）导致首次 Do 立即报错，
 	// 立即清理陈旧空闲连接并透明重试一次新建连接，实现长周期连接关闭自愈。
-	if err != nil && ctx.Err() == nil && isStaleKeepAliveError(err) {
+	if err != nil && ctx.Err() == nil && IsStaleKeepAliveError(err) {
 		client.CloseIdleConnections()
 		if retryReq, rErr := buildReq(); rErr == nil {
 			resp, err = client.Do(retryReq)
@@ -630,18 +639,6 @@ func (p *segmentProgress) delta() []int { return p.sinceReport }
 
 func (p *segmentProgress) resetDelta() { p.sinceReport = p.sinceReport[:0] }
 
-// liveBytes 返回已落盘字节总量：已完成分片按整片大小计，进行中的分片按已写入的字节计。
-// 调用方必须持有下载进度的互斥锁（见 DownloadWithPrefix）。
-func (p *segmentProgress) liveBytes(meters []segmentMeter) int64 {
-	total := p.downloaded
-	for i := range meters {
-		if !p.done[i] {
-			total += meters[i].written.Load()
-		}
-	}
-	return total
-}
-
 // segmentMeter 是一个分片的字节计量器：已写入字节与响应头给出的分片大小。
 // 写入发生在分片工作协程（io.Copy 的每一块），读取发生在进度回调，因此用原子量。
 type segmentMeter struct {
@@ -700,30 +697,28 @@ func (f *Fetcher) DownloadWithPrefix(ctx context.Context, pl *MediaPlaylist, dir
 		return nil, err
 	}
 
-	// 已完成的分片（续传时已在磁盘上）直接计入进度起点。meters 记录每个分片正在写入的字节：
-	// 慢链路上分片可能几十秒才完成一片，只在完成时汇报会让速度与进度整段停住，最后几片一起
-	// 落盘时再突然跳一大格。
+	// 已完成的分片（续传时已在磁盘上）直接计入进度起点。meters 记录每个分片正在写入的字节；
+	// active 仅追踪正在下载中的分片（大小 ≤ concurrency），让 report 在数千分片清单下保持 O(concurrency)。
 	var mu sync.Mutex
 	progress := newSegmentProgress(len(pl.Segments))
 	meters := make([]segmentMeter, len(pl.Segments))
+	ratios := make([]float64, len(pl.Segments))
+	active := make(map[int]struct{}, concurrency)
 	for i, name := range inputs.Segments {
 		if info, statErr := os.Stat(filepath.Join(dir, name)); statErr == nil {
 			progress.markComplete(i, info.Size())
+			ratios[i] = 1
 		}
 	}
-	// ratios 每次回调复用一份，调用方只能在回调内读取（与 CompletedIndices 同一约定）。
-	ratios := make([]float64, len(pl.Segments))
 	report := func() {
 		if onProgress != nil {
-			for i := range meters {
-				if progress.done[i] {
-					ratios[i] = 1
-				} else {
-					ratios[i] = meters[i].ratio()
-				}
+			live := progress.downloaded
+			for idx := range active {
+				ratios[idx] = meters[idx].ratio()
+				live += meters[idx].written.Load()
 			}
 			onProgress(Progress{
-				Downloaded:       progress.liveBytes(meters),
+				Downloaded:       live,
 				Completed:        progress.completed,
 				TotalCount:       len(pl.Segments),
 				CompletedIndices: progress.delta(),
@@ -783,11 +778,14 @@ func (f *Fetcher) DownloadWithPrefix(ctx context.Context, pl *MediaPlaylist, dir
 		}()
 	}
 
+	dlCtx, dlCancel := context.WithCancel(ctx)
+	defer dlCancel()
+
 	gate := newSegmentFlowGate(concurrency)
 	stopWatchCancel := make(chan struct{})
 	go func() {
 		select {
-		case <-ctx.Done():
+		case <-dlCtx.Done():
 			gate.close()
 		case <-stopWatchCancel:
 		}
@@ -802,11 +800,9 @@ func (f *Fetcher) DownloadWithPrefix(ctx context.Context, pl *MediaPlaylist, dir
 	var wg sync.WaitGroup
 
 	for range concurrency {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for {
-				if !gate.acquire(ctx) {
+				if !gate.acquire(dlCtx) {
 					return
 				}
 				mu.Lock()
@@ -817,25 +813,30 @@ func (f *Fetcher) DownloadWithPrefix(ctx context.Context, pl *MediaPlaylist, dir
 				}
 				item := pending[nextIdx]
 				nextIdx++
+				active[item.index] = struct{}{}
 				mu.Unlock()
 
-				written, fetchErr := f.fetchSegmentWithFlow(ctx, item.seg, item.dest, gate, &meters[item.index])
+				written, fetchErr := f.fetchSegmentWithFlow(dlCtx, item.seg, item.dest, gate, &meters[item.index])
 				gate.release()
 
 				mu.Lock()
+				delete(active, item.index)
 				if fetchErr != nil {
+					ratios[item.index] = 0
 					if firstErr == nil && !errors.Is(fetchErr, context.Canceled) {
 						firstErr = fetchErr
 						gate.close()
+						dlCancel()
 					}
 					mu.Unlock()
 					return
 				}
+				ratios[item.index] = 1
 				progress.markComplete(item.index, written)
 				report()
 				mu.Unlock()
 			}
-		}()
+		})
 	}
 	wg.Wait()
 
@@ -950,7 +951,7 @@ func (f *Fetcher) fetchSegmentWithFlow(ctx context.Context, seg Segment, dest st
 		}
 		// P2-2: 若分片在读取途中遭遇长连接被服务端主动关闭/重置，首次触发时主动清理空闲连接池并立即自愈重试，
 		// 不计入分片失败次数、不触发并发缩容也不引入退避等待。
-		if !staleRecovered && ctx.Err() == nil && isStaleKeepAliveError(err) {
+		if !staleRecovered && ctx.Err() == nil && IsStaleKeepAliveError(err) {
 			staleRecovered = true
 			f.activeClient().CloseIdleConnections()
 			attempt--
@@ -1009,7 +1010,7 @@ func (f *Fetcher) downloadOnce(ctx context.Context, seg Segment, dest string, me
 	if err != nil {
 		return 0, gen, err
 	}
-	plain, err := DecryptAES128(encrypted, key, iv)
+	plain, err := DecryptAES128InPlace(encrypted, key, iv)
 	if err != nil {
 		return 0, gen, err
 	}
@@ -1027,6 +1028,20 @@ func (f *Fetcher) downloadOnce(ctx context.Context, seg Segment, dest string, me
 
 // streamToDisk 直接把未加密的分片写进目标文件：不经过内存，大分片也不会占用额外内存。
 func (f *Fetcher) streamToDisk(ctx context.Context, seg Segment, dest string, meter *segmentMeter) (int64, uint64, error) {
+	partPath := dest + ".part"
+	// 若上一次尝试已经完整下载并校验通过、仅在最终 Rename 时被外部句柄短暂阻塞，
+	// 且该 .part 文件长度与期望完全一致，在发起网络请求前直接完成原子改名，免去重复下载。
+	if seg.RangeLength > 0 {
+		if info, statErr := os.Stat(partPath); statErr == nil && info.Size() == seg.RangeLength {
+			if err := atomicfile.Rename(partPath, dest); err == nil {
+				f.mu.Lock()
+				gen := f.targetGen
+				f.mu.Unlock()
+				return seg.RangeLength, gen, nil
+			}
+		}
+	}
+
 	// 超时覆盖从发请求到读完响应体的全程：服务器发出响应头后停住不动是最难缠的
 	// 卡死形态，只有把 body 读取也放进同一个期限里才兜得住。空闲看门狗再补一刀：
 	// 字节流彻底停止时不必等满总超时。
@@ -1051,16 +1066,6 @@ func (f *Fetcher) streamToDisk(ctx context.Context, seg Segment, dest string, me
 		body = lim.Reader(ctx, body)
 	}
 
-	partPath := dest + ".part"
-	// 若上一次尝试已经完整下载并校验通过、仅在最终 Rename 时被外部句柄短暂阻塞，
-	// 且该 .part 文件长度与期望完全一致，可直接尝试完成原子改名，免去重复落盘。
-	if seg.RangeLength > 0 {
-		if info, statErr := os.Stat(partPath); statErr == nil && info.Size() == seg.RangeLength {
-			if err := atomicfile.Rename(partPath, dest); err == nil {
-				return seg.RangeLength, gen, nil
-			}
-		}
-	}
 	file, err := os.OpenFile(partPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
 	if err != nil {
 		return 0, gen, err
@@ -1115,15 +1120,26 @@ func (f *Fetcher) readAll(ctx context.Context, seg Segment) ([]byte, uint64, err
 	return data, gen, nil
 }
 
-// fetchKey 取一个密钥并缓存：同一密钥地址在同一次下载里只取一次。
+// fetchKey 取一个密钥并缓存：同一密钥地址在同一次下载里并发去重，只发起一次请求。
 func (f *Fetcher) fetchKey(ctx context.Context, uri string) ([]byte, uint64, error) {
 	f.mu.Lock()
-	cached, ok := f.keys[uri]
-	gen := f.targetGen
-	f.mu.Unlock()
-	if ok {
+	if cached, ok := f.keys[uri]; ok {
+		gen := f.targetGen
+		f.mu.Unlock()
 		return cached, gen, nil
 	}
+	if inFlight, ok := f.keyInFlight[uri]; ok {
+		f.mu.Unlock()
+		select {
+		case <-inFlight.done:
+			return inFlight.key, inFlight.gen, inFlight.err
+		case <-ctx.Done():
+			return nil, 0, ctx.Err()
+		}
+	}
+	call := &keyFetchCall{done: make(chan struct{})}
+	f.keyInFlight[uri] = call
+	f.mu.Unlock()
 
 	key, gen, err := func() ([]byte, uint64, error) {
 		ctx, cancel := withRequestTimeout(ctx)
@@ -1142,17 +1158,23 @@ func (f *Fetcher) fetchKey(ctx context.Context, uri string) ([]byte, uint64, err
 		}
 		return data, gen, nil
 	}()
-	if err != nil {
-		return nil, gen, err
-	}
-	if len(key) != 16 {
-		return nil, gen, fmt.Errorf("AES-128 密钥必须是 16 字节，实际 %d 字节", len(key))
+	if err == nil && len(key) != 16 {
+		err = fmt.Errorf("AES-128 密钥必须是 16 字节，实际 %d 字节", len(key))
 	}
 
+	call.key = key
+	call.gen = gen
+	call.err = err
+
 	f.mu.Lock()
-	f.keys[uri] = key
+	if err == nil {
+		f.keys[uri] = key
+	}
+	delete(f.keyInFlight, uri)
 	f.mu.Unlock()
-	return key, gen, nil
+	close(call.done)
+
+	return key, gen, err
 }
 
 // do 发起一次带任务请求上下文的 GET；length 大于 0 时按范围取。

@@ -6,6 +6,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net/url"
 	"strings"
 
@@ -19,20 +20,27 @@ import (
 	"sheep-get/internal/window"
 )
 
+func hasHeaderCaseInsensitive(headers map[string]string, key string) bool {
+	for k, v := range headers {
+		if strings.EqualFold(k, key) && v != "" {
+			return true
+		}
+	}
+	return false
+}
+
 // handoverHeaders 把扩展交过来的请求上下文整理成这次下载要用的请求头。
 // 以扩展给的自定义头为底：Cookie 与 Referer 只在扩展没给同名头时补上，页面地址为空就不给。
 // 交接、清晰度列表与媒体概览三条路径共用这一份整理，扩展交过来什么就带什么。
 func handoverHeaders(creds *server.CredentialsPayload, referrer string) map[string]string {
 	headers := make(map[string]string)
 	if creds != nil {
-		for name, value := range creds.Headers {
-			headers[name] = value
-		}
-		if creds.Cookies != "" && headers["Cookie"] == "" {
+		maps.Copy(headers, creds.Headers)
+		if creds.Cookies != "" && !hasHeaderCaseInsensitive(headers, "Cookie") {
 			headers["Cookie"] = creds.Cookies
 		}
 	}
-	if referrer != "" && headers["Referer"] == "" {
+	if referrer != "" && !hasHeaderCaseInsensitive(headers, "Referer") {
 		headers["Referer"] = referrer
 	}
 	return headers
@@ -237,6 +245,7 @@ func (a *App) directDownload(ctx context.Context, req window.DownloadRequest, di
 	downloads := intake.New(a.manager, a.settings)
 	target := downloads.Begin(ctx, intake.Request{
 		URL:             urlStr,
+		AudioURL:        req.AudioURL,
 		Headers:         req.Headers,
 		Filename:        req.Filename,
 		Directory:       req.Directory,

@@ -57,4 +57,24 @@ describe('Select', () => {
     unmount();
     expect(document.documentElement.getAttribute('data-has-overlay')).toBeNull();
   });
+
+  it('invokes onChange exactly once when selecting an option', () => {
+    const onChange = vi.fn();
+    render(
+      <Select
+        value="a"
+        onChange={onChange}
+        options={[
+          { value: 'a', label: '选项 A' },
+          { value: 'b', label: '选项 B' },
+        ]}
+        defaultOpen
+      />,
+    );
+
+    fireEvent.click(screen.getByText('选项 B'));
+
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(onChange).toHaveBeenCalledWith('b');
+  });
 });

@@ -52,11 +52,11 @@ func (s *SettingsService) load() {
 	s.current = loaded.ValidateAndFallback(s.fallbackDownloadDir, s.fallbackTempDir)
 }
 
-// Get returns the current active settings snapshot safely.
+// Get returns the current active settings snapshot safely (deep-copied slices).
 func (s *SettingsService) Get() Settings {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.current
+	return s.current.Clone()
 }
 
 // Update validates, atomically persists and updates the in-memory snapshot.
@@ -64,18 +64,18 @@ func (s *SettingsService) Update(req Settings) (Settings, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	validated := req.ValidateAndFallback(s.fallbackDownloadDir, s.fallbackTempDir)
+	validated := req.ValidateAndFallback(s.fallbackDownloadDir, s.fallbackTempDir).Clone()
 
 	data, err := json.MarshalIndent(validated, "", "  ")
 	if err != nil {
-		return s.current, fmt.Errorf("failed to marshal settings: %w", err)
+		return s.current.Clone(), fmt.Errorf("failed to marshal settings: %w", err)
 	}
 
-	// 配置只在用户点保存时写入，频率低，因此同步落盘，避免关机或断电后读到空配置。
-	if err := atomicfile.Write(s.filePath, data, 0644, true); err != nil {
-		return s.current, fmt.Errorf("failed to persist settings: %w", err)
+	// 配置含 APIKey，仅当前用户可读写；同步落盘避免断电后读到空配置。
+	if err := atomicfile.Write(s.filePath, data, 0600, true); err != nil {
+		return s.current.Clone(), fmt.Errorf("failed to persist settings: %w", err)
 	}
 
 	s.current = validated
-	return validated, nil
+	return validated.Clone(), nil
 }

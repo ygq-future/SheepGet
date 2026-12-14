@@ -69,7 +69,12 @@ type Server struct {
 	configVersion  atomic.Int64
 	onStatusChange func(Status)
 	statusCh       chan Status
+	closed         bool
+	openAPIPort    int
+	openAPIBody    []byte
 }
+
+const maxRequestBodyBytes = 1 << 20 // 1 MiB
 
 // NewServer creates an unstarted local loopback server instance.
 func NewServer(sessionPath string, handler DownloadHandler, configProvider ConfigProvider) *Server {
@@ -130,6 +135,9 @@ func (s *Server) statusWorker() {
 }
 
 func (s *Server) notifyStatusChangeLocked() {
+	if s.closed {
+		return
+	}
 	st := Status{
 		Running:        s.listener != nil,
 		Port:           s.port,
@@ -143,7 +151,10 @@ func (s *Server) notifyStatusChangeLocked() {
 		case <-s.statusCh:
 		default:
 		}
-		s.statusCh <- st
+		select {
+		case s.statusCh <- st:
+		default:
+		}
 	}
 }
 
@@ -184,30 +195,41 @@ func listenWithAutoIncrement(basePort int) (net.Listener, int, error) {
 // without dropping the existing server if all candidate ports are occupied.
 func (s *Server) Restart(newPort int) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	targetPort := s.targetPort
 	if newPort > 0 {
 		targetPort = newPort
 	}
+	s.mu.Unlock()
 
 	newLn, actualPort, err := listenWithAutoIncrement(targetPort)
 	if err != nil {
+		s.mu.Lock()
 		s.lastErr = err.Error()
 		s.notifyStatusChangeLocked()
+		s.mu.Unlock()
 		return err
 	}
 
 	// If the listening port changed and we have connected clients,
-	// notify them so they immediately migrate to the new port before the old server shuts down.
+	// snapshot clients under lock and notify them outside s.mu before stopping the old server.
+	var migrateConns []*websocket.Conn
+	s.mu.RLock()
 	if s.port != actualPort && len(s.clients) > 0 {
+		migrateConns = make([]*websocket.Conn, 0, len(s.clients))
+		for conn := range s.clients {
+			migrateConns = append(migrateConns, conn)
+		}
+	}
+	s.mu.RUnlock()
+
+	if len(migrateConns) > 0 {
 		migrationMsg := EventMessage{
 			Event: protocol.EventServerMigrated,
 			Data: map[string]any{
 				"port": actualPort,
 			},
 		}
-		for conn := range s.clients {
+		for _, conn := range migrateConns {
 			ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 			_ = wsjson.Write(ctx, conn, migrationMsg)
 			cancel()
@@ -215,8 +237,15 @@ func (s *Server) Restart(newPort int) error {
 		time.Sleep(50 * time.Millisecond)
 	}
 
-	// Successfully bound new port; now safely stop previous server and switch
-	s.stopLocked()
+	// Detach old server under lock, then shut it down outside s.mu to prevent lock inversion
+	// with in-flight handlers (authMiddleware / handleDiscover / handleEvents defer).
+	s.mu.Lock()
+	detached := s.detachLocked(false)
+	s.mu.Unlock()
+	detached.shutdown()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.targetPort = targetPort
 	return s.startWithListenerLocked(newLn)
 }
@@ -231,57 +260,91 @@ func (s *Server) startLocked() error {
 	return s.startWithListenerLocked(ln)
 }
 
+type detachedServer struct {
+	clients     []*websocket.Conn
+	httpServer  *http.Server
+	listener    net.Listener
+	sessionPath string
+}
+
+func (d detachedServer) shutdown() {
+	for _, conn := range d.clients {
+		_ = conn.Close(websocket.StatusNormalClosure, "server shutting down")
+	}
+	if d.httpServer != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = d.httpServer.Shutdown(ctx)
+		cancel()
+	}
+	if d.listener != nil {
+		_ = d.listener.Close()
+	}
+	if d.sessionPath != "" {
+		_ = os.Remove(d.sessionPath)
+	}
+}
+
+func (s *Server) detachLocked(removeSession bool) detachedServer {
+	var clients []*websocket.Conn
+	if len(s.clients) > 0 {
+		clients = make([]*websocket.Conn, 0, len(s.clients))
+		for conn := range s.clients {
+			clients = append(clients, conn)
+			delete(s.clients, conn)
+		}
+	}
+	d := detachedServer{
+		clients:    clients,
+		httpServer: s.httpServer,
+		listener:   s.listener,
+	}
+	if removeSession {
+		d.sessionPath = s.sessionPath
+	}
+	s.httpServer = nil
+	s.listener = nil
+	s.notifyStatusChangeLocked()
+	return d
+}
+
 // Stop gracefully terminates all active connections, closes the server, and deletes the session file.
 func (s *Server) Stop() error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.stopLocked()
+	detached := s.detachLocked(true)
+	s.mu.Unlock()
+	detached.shutdown()
 	return nil
 }
 
-func (s *Server) stopLocked() {
-	for conn := range s.clients {
-		_ = conn.Close(websocket.StatusNormalClosure, "server shutting down")
-		delete(s.clients, conn)
+// Close permanently shuts down the server and terminates its background status worker goroutine.
+func (s *Server) Close() error {
+	_ = s.Stop()
+	s.mu.Lock()
+	if !s.closed {
+		s.closed = true
+		close(s.statusCh)
 	}
-
-	if s.httpServer != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_ = s.httpServer.Shutdown(ctx)
-		cancel()
-		s.httpServer = nil
-	}
-
-	if s.listener != nil {
-		_ = s.listener.Close()
-		s.listener = nil
-	}
-
-	if s.sessionPath != "" {
-		_ = os.Remove(s.sessionPath)
-	}
-	s.notifyStatusChangeLocked()
-
+	s.mu.Unlock()
+	return nil
 }
 
 func (s *Server) startWithListenerLocked(ln net.Listener) error {
-	s.listener = ln
-	s.port = ln.Addr().(*net.TCPAddr).Port
+	port := ln.Addr().(*net.TCPAddr).Port
 	// Generate secure random token (32 bytes = 64 hex characters)
 	tokenBytes := make([]byte, 32)
 	if _, err := rand.Read(tokenBytes); err != nil {
 		_ = ln.Close()
 		return fmt.Errorf("failed to generate secure session token: %w", err)
 	}
-	s.sessionToken = hex.EncodeToString(tokenBytes)
-	s.startedAt = time.Now().Unix()
+	sessionToken := hex.EncodeToString(tokenBytes)
+	startedAt := time.Now().Unix()
 
-	// Write session.json atomically
+	// Write session.json atomically before marking listener active
 	meta := SessionMetadata{
-		Port:         s.port,
-		SessionToken: s.sessionToken,
+		Port:         port,
+		SessionToken: sessionToken,
 		PID:          os.Getpid(),
-		StartedAt:    s.startedAt,
+		StartedAt:    startedAt,
 	}
 	metaBytes, err := json.MarshalIndent(meta, "", "  ")
 	if err != nil {
@@ -292,6 +355,11 @@ func (s *Server) startWithListenerLocked(ln net.Listener) error {
 		_ = ln.Close()
 		return fmt.Errorf("failed to write session file: %w", err)
 	}
+
+	s.listener = ln
+	s.port = port
+	s.sessionToken = sessionToken
+	s.startedAt = startedAt
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET "+protocol.PathDiscover, s.handleDiscover)
@@ -307,9 +375,10 @@ func (s *Server) startWithListenerLocked(ln net.Listener) error {
 	mux.HandleFunc("GET "+protocol.PathOpenAPISpec, s.handleOpenAPISpec)
 	mux.HandleFunc("POST "+protocol.PathTasks, s.authMiddleware(s.handleCreateTask))
 	srv := &http.Server{
-		Handler:      mux,
-		ReadTimeout:  10 * time.Second,
-		WriteTimeout: 10 * time.Second,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 	s.httpServer = srv
 
@@ -336,11 +405,6 @@ func (s *Server) SessionToken() string {
 	return s.sessionToken
 }
 
-// ConfigVersion returns the current version timestamp of takeover configuration.
-func (s *Server) ConfigVersion() int64 {
-	return s.configVersion.Load()
-}
-
 // BroadcastTakeoverConfig increments the configuration version and broadcasts it to connected clients.
 func (s *Server) BroadcastTakeoverConfig(syncData TakeoverConfigSync) {
 	newVersion := time.Now().Unix()
@@ -363,14 +427,20 @@ func (s *Server) BroadcastTakeoverConfig(syncData TakeoverConfigSync) {
 	}
 }
 
+func (s *Server) isAuthorized(token string) bool {
+	if token == "" {
+		return false
+	}
+	s.mu.RLock()
+	currentToken := s.sessionToken
+	apiKey := s.apiKey
+	s.mu.RUnlock()
+	return token == currentToken || (apiKey != "" && token == apiKey)
+}
+
 func (s *Server) authMiddleware(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		token := r.Header.Get(protocol.HeaderToken)
-		s.mu.RLock()
-		currentToken := s.sessionToken
-		apiKey := s.apiKey
-		s.mu.RUnlock()
-		if token == "" || (token != currentToken && (apiKey == "" || token != apiKey)) {
+		if !s.isAuthorized(r.Header.Get(protocol.HeaderToken)) {
 			w.Header().Set("Content-Type", "application/json")
 			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
 			return
@@ -422,6 +492,16 @@ func (s *Server) handleOpenAPISpec(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 
+	port := s.Port()
+	s.mu.RLock()
+	if s.openAPIPort == port && len(s.openAPIBody) > 0 {
+		cached := s.openAPIBody
+		s.mu.RUnlock()
+		_, _ = w.Write(cached)
+		return
+	}
+	s.mu.RUnlock()
+
 	spec := map[string]any{
 		"openapi": "3.1.0",
 		"info": map[string]any{
@@ -431,7 +511,7 @@ func (s *Server) handleOpenAPISpec(w http.ResponseWriter, r *http.Request) {
 		},
 		"servers": []map[string]any{
 			{
-				"url":         fmt.Sprintf("http://127.0.0.1:%d", s.Port()),
+				"url":         fmt.Sprintf("http://127.0.0.1:%d", port),
 				"description": "Local active server",
 			},
 		},
@@ -556,7 +636,13 @@ func (s *Server) handleOpenAPISpec(w http.ResponseWriter, r *http.Request) {
 		},
 	}
 
-	_ = json.NewEncoder(w).Encode(spec)
+	if body, err := json.Marshal(spec); err == nil {
+		s.mu.Lock()
+		s.openAPIPort = port
+		s.openAPIBody = body
+		s.mu.Unlock()
+		_, _ = w.Write(body)
+	}
 }
 
 // pingPayload answers liveness probes. The version is read once from internal/version
@@ -593,6 +679,7 @@ func (s *Server) handleTakeoverConfig(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleHandover(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
 	var req HandoverRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
@@ -640,6 +727,7 @@ func (s *Server) handleHandover(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleHLSVariants(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
 	var req HLSVariantsRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
@@ -666,6 +754,7 @@ func (s *Server) handleHLSVariants(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleMediaProbe(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
 	var req MediaProbeRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
@@ -692,6 +781,7 @@ func (s *Server) handleMediaProbe(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
 	var req CreateTaskRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
@@ -733,11 +823,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	if token == "" {
 		token = r.Header.Get(protocol.HeaderToken)
 	}
-	s.mu.RLock()
-	curToken := s.sessionToken
-	apiKey := s.apiKey
-	s.mu.RUnlock()
-	if token == "" || (token != curToken && (apiKey == "" || token != apiKey)) {
+	if !s.isAuthorized(token) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}

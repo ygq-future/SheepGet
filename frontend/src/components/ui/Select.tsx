@@ -115,10 +115,6 @@ export function Select<T extends string | number>({
                   onChange(opt.value);
                   setOpen(false);
                 }}
-                onClick={() => {
-                  onChange(opt.value);
-                  setOpen(false);
-                }}
                 className={`group flex cursor-pointer items-center justify-between rounded-md px-2.5 py-1.5 text-xs font-medium outline-hidden transition-colors select-none ${
                   isSelected
                     ? 'bg-[var(--accent-muted)] text-[var(--accent)]'

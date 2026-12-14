@@ -1,4 +1,4 @@
-import { useRef, useCallback, type KeyboardEvent } from 'react';
+import { useRef, useCallback, useEffect, type KeyboardEvent } from 'react';
 
 interface SliderProps {
   min: number;
@@ -6,6 +6,7 @@ interface SliderProps {
   step?: number;
   value: number;
   onChange: (val: number) => void;
+  onValueCommit?: (val: number) => void;
   className?: string;
   disabled?: boolean;
 }
@@ -16,39 +17,71 @@ export function Slider({
   step = 1,
   value,
   onChange,
+  onValueCommit,
   className = '',
   disabled = false,
 }: SliderProps) {
   const trackRef = useRef<HTMLDivElement>(null);
+  const latestValueRef = useRef(value);
+  useEffect(() => {
+    latestValueRef.current = value;
+  }, [value]);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.();
+      dragCleanupRef.current = null;
+    };
+  }, []);
 
   const percentage = Math.min(100, Math.max(0, ((value - min) / (max - min)) * 100));
 
-  const updateFromPosition = useCallback(
-    (clientX: number) => {
-      if (!trackRef.current || disabled) return;
+  const computeFromPosition = useCallback(
+    (clientX: number): number | null => {
+      if (!trackRef.current || disabled) return null;
       const rect = trackRef.current.getBoundingClientRect();
+      if (rect.width <= 0) return null;
       const pos = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
       const rawValue = min + pos * (max - min);
       const steppedValue = Math.round((rawValue - min) / step) * step + min;
-      const clamped = Math.min(max, Math.max(min, steppedValue));
-      onChange(clamped);
+      return Math.min(max, Math.max(min, steppedValue));
     },
-    [min, max, step, onChange, disabled],
+    [min, max, step, disabled],
   );
 
   const handleMouseDown = (e: React.MouseEvent) => {
     if (disabled) return;
-    updateFromPosition(e.clientX);
+    dragCleanupRef.current?.();
+
+    const emitIfChanged = (clientX: number) => {
+      const clamped = computeFromPosition(clientX);
+      if (clamped !== null && clamped !== latestValueRef.current) {
+        latestValueRef.current = clamped;
+        onChange(clamped);
+      }
+    };
+
+    emitIfChanged(e.clientX);
 
     const onMouseMove = (moveEvent: MouseEvent) => {
-      updateFromPosition(moveEvent.clientX);
+      emitIfChanged(moveEvent.clientX);
+    };
+
+    const cleanup = () => {
+      window.removeEventListener('mousemove', onMouseMove);
+      window.removeEventListener('mouseup', onMouseUp);
+      if (dragCleanupRef.current === cleanup) {
+        dragCleanupRef.current = null;
+      }
     };
 
     const onMouseUp = () => {
-      window.removeEventListener('mousemove', onMouseMove);
-      window.removeEventListener('mouseup', onMouseUp);
+      cleanup();
+      onValueCommit?.(latestValueRef.current);
     };
 
+    dragCleanupRef.current = cleanup;
     window.addEventListener('mousemove', onMouseMove);
     window.addEventListener('mouseup', onMouseUp);
   };
@@ -57,10 +90,18 @@ export function Slider({
     if (disabled) return;
     if (e.key === 'ArrowRight' || e.key === 'ArrowUp') {
       e.preventDefault();
-      onChange(Math.min(max, value + step));
+      const next = Math.min(max, value + step);
+      if (next !== value) {
+        onChange(next);
+        onValueCommit?.(next);
+      }
     } else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') {
       e.preventDefault();
-      onChange(Math.max(min, value - step));
+      const next = Math.max(min, value - step);
+      if (next !== value) {
+        onChange(next);
+        onValueCommit?.(next);
+      }
     }
   };
 

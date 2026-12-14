@@ -2,6 +2,7 @@ package engine
 
 import (
 	"archive/zip"
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -203,15 +204,30 @@ func (m *Manager) RegisterBundleMember(ctx context.Context, req BundleRegisterRe
 	m.bundleMu.Lock()
 	defer m.bundleMu.Unlock()
 
-	tasks, err := m.store.List(ctx)
-	if err != nil {
-		return nil, err
-	}
 	var existing *task.Task
-	for _, t := range tasks {
-		if t.IsBundle() && t.Bundle.ZipID == zipID {
-			existing = t
-			break
+	if m.bundleTaskIDs != nil {
+		if cachedID, ok := m.bundleTaskIDs[zipID]; ok {
+			if t, err := m.store.Get(ctx, cachedID); err == nil && t.IsBundle() && t.Bundle.ZipID == zipID {
+				existing = t
+			} else {
+				delete(m.bundleTaskIDs, zipID)
+			}
+		}
+	}
+	if existing == nil {
+		tasks, err := m.store.List(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for _, t := range tasks {
+			if t.IsBundle() && t.Bundle.ZipID == zipID {
+				existing = t
+				if m.bundleTaskIDs == nil {
+					m.bundleTaskIDs = make(map[string]string)
+				}
+				m.bundleTaskIDs[zipID] = t.ID
+				break
+			}
 		}
 	}
 
@@ -320,6 +336,10 @@ func (m *Manager) RegisterBundleMember(ctx context.Context, req BundleRegisterRe
 	if err := m.store.Save(ctx, t); err != nil {
 		return nil, err
 	}
+	if m.bundleTaskIDs == nil {
+		m.bundleTaskIDs = make(map[string]string)
+	}
+	m.bundleTaskIDs[zipID] = t.ID
 	m.notifyPayload(t.EventView())
 	if req.Final {
 		m.schedule()
@@ -684,6 +704,7 @@ type bundleProgress struct {
 	lastPublish    time.Time
 	lastSave       time.Time
 	lastSavedBytes int64
+	publishMu      sync.Mutex
 	published      int64
 	speed          speedMeter
 }
@@ -720,11 +741,11 @@ func (p *bundleProgress) publish(event, full *task.Task) {
 	}
 	event.ElapsedNano = elapsed
 
-	p.manager.mu.Lock()
+	p.publishMu.Lock()
 	delta := max(event.Downloaded-p.published, 0)
 	p.published = event.Downloaded
 	event.Speed = p.speed.observe(time.Now(), delta)
-	p.manager.mu.Unlock()
+	p.publishMu.Unlock()
 
 	if !p.manager.taskDeleted(p.taskID) {
 		p.manager.notifyPayload(event)
@@ -773,7 +794,8 @@ func (m *Manager) runBundlePackaging(ctx context.Context, t *task.Task) error {
 		return fmt.Errorf("无法创建 zip 临时文件: %w", err)
 	}
 
-	zw := zip.NewWriter(file)
+	bw := bufio.NewWriterSize(file, 256*1024)
+	zw := zip.NewWriter(bw)
 	writeErr := func() error {
 		for i := range t.Bundle.Members {
 			if err := ctx.Err(); err != nil {
@@ -791,24 +813,29 @@ func (m *Manager) runBundlePackaging(ctx context.Context, t *task.Task) error {
 		return nil
 	}()
 
-	closeErr := zw.Close()
-	syncErr := file.Sync()
-	fileErr := file.Close()
 	if writeErr != nil {
+		_ = file.Close()
 		_ = os.Remove(partPath)
 		return writeErr
 	}
-	if closeErr != nil {
+	if err := zw.Close(); err != nil {
+		_ = file.Close()
 		_ = os.Remove(partPath)
-		return closeErr
+		return err
 	}
-	if syncErr != nil {
+	if err := bw.Flush(); err != nil {
+		_ = file.Close()
 		_ = os.Remove(partPath)
-		return syncErr
+		return err
 	}
-	if fileErr != nil {
+	if err := file.Sync(); err != nil {
+		_ = file.Close()
 		_ = os.Remove(partPath)
-		return fileErr
+		return err
+	}
+	if err := file.Close(); err != nil {
+		_ = os.Remove(partPath)
+		return err
 	}
 
 	if err := moveFile(partPath, destPath); err != nil {

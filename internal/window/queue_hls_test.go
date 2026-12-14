@@ -2,6 +2,7 @@ package window
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 // hlsProbeEngine 是一个只为 HLS 清晰度选择服务的轻量引擎：只有真正跑在这条链路上的
 // 方法有实现，其余返回零值。
 type hlsProbeEngine struct {
+	mu sync.Mutex
 	// probe 是 ProbeURL 要返回的结果；交给测试逐个设置。
 	probe *engine.ProbeResult
 	// resolve 是 ResolveHLSVariant 要返回的来源；交给测试逐个设置。
@@ -27,16 +29,34 @@ type hlsProbeEngine struct {
 	duplicateTask *task.Task
 }
 
+func (e *hlsProbeEngine) setResolve(src *hls.Source) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.resolve = src
+}
+
+func (e *hlsProbeEngine) getCreateCalls() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.createCalls
+}
+
 func (e *hlsProbeEngine) ProbeURL(context.Context, string, map[string]string) (*engine.ProbeResult, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	return e.probe, nil
 }
 
 func (e *hlsProbeEngine) ResolveHLSVariant(_ context.Context, _, variantURI string, _ map[string]string) (*hls.Source, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	e.resolvedURI = variantURI
 	return e.resolve, nil
 }
 
 func (e *hlsProbeEngine) FindDuplicateTaskWithVariant(_ context.Context, _, variantURI string) (*task.Task, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	if e.duplicateTask != nil && e.duplicateTask.IsHLS() && e.duplicateTask.Media != nil && variantURI != "" {
 		if e.duplicateTask.Media.Variant.URI != variantURI {
 			return nil, nil
@@ -46,6 +66,8 @@ func (e *hlsProbeEngine) FindDuplicateTaskWithVariant(_ context.Context, _, vari
 }
 
 func (e *hlsProbeEngine) CreateTask(_ context.Context, req engine.CreateRequest) (*task.Task, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	e.createCalls++
 	e.createdProbe = req.Probe
 	return &task.Task{ID: "task_created", URL: req.URL, PageURL: req.PageURL, CategoryID: req.CategoryID}, nil
@@ -60,6 +82,8 @@ func (e *hlsProbeEngine) CancelPreDownload(context.Context, string) error {
 }
 
 func (e *hlsProbeEngine) ResolveDuplicate(_ context.Context, req engine.DuplicateRequest) (*task.Task, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	e.createdProbe = req.Probe
 	return &task.Task{ID: "task_duplicate_resolved", CategoryID: req.CategoryID}, nil
 }
@@ -345,7 +369,7 @@ func TestQueueController_SelectHLSVariant_StartsPreDownloadWhenEnabled(t *testin
 		t.Fatalf("enqueue failed: %v", err)
 	}
 
-	if eng.createCalls != 0 {
+	if eng.getCreateCalls() != 0 {
 		t.Fatal("未选定清晰度前不应该启动提前下载")
 	}
 
@@ -355,7 +379,7 @@ func TestQueueController_SelectHLSVariant_StartsPreDownloadWhenEnabled(t *testin
 
 	// 等待异步启动落地
 	deadline := time.After(2 * time.Second)
-	for eng.createCalls == 0 {
+	for eng.getCreateCalls() == 0 {
 		select {
 		case <-deadline:
 			t.Fatal("选定清晰度后应该触发提前下载，但在 2s 内未被调用")
@@ -497,12 +521,12 @@ func TestQueueController_HLS_DifferentVariantsAreNotDuplicates(t *testing.T) {
 	}
 
 	// 2. Select same variant 184p -> should now detect duplicate!
-	eng.resolve = &hls.Source{
+	eng.setResolve(&hls.Source{
 		PlaylistURL: masterURL,
 		Variant:     hls.Variant{URI: "https://example.com/184.m3u8", Height: 184},
 		Duration:    100,
 		TotalBytes:  15 * 1024 * 1024,
-	}
+	})
 	if err := qc.SelectHLSVariant(context.Background(), resp.RequestID, masterURL, "https://example.com/184.m3u8"); err != nil {
 		t.Fatalf("SelectHLSVariant failed: %v", err)
 	}

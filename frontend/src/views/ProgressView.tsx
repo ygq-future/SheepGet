@@ -62,53 +62,49 @@ import {
  * 4. StatusPaused
  * 5. StatusError
  */
+function taskStatusPriority(status: taskModels.Status): number {
+  switch (status) {
+    case taskModels.Status.StatusProcessing:
+      return 1;
+    case taskModels.Status.StatusDownloading:
+      return 2;
+    case taskModels.Status.StatusCollecting:
+      return 3;
+    case taskModels.Status.StatusQueued:
+      return 4;
+    case taskModels.Status.StatusPaused:
+      return 5;
+    case taskModels.Status.StatusError:
+      return 6;
+    default:
+      return 7;
+  }
+}
+
 export function sortActiveTasks(taskList: taskModels.Task[]): taskModels.Task[] {
-  return [...taskList].sort((a, b) => {
-    const statusPriority = (t: taskModels.Task) => {
-      switch (t.status) {
-        case taskModels.Status.StatusProcessing:
-          return 1;
-        case taskModels.Status.StatusDownloading:
-          return 2;
-        case taskModels.Status.StatusCollecting:
-          return 3;
-        case taskModels.Status.StatusQueued:
-          return 4;
-        case taskModels.Status.StatusPaused:
-          return 5;
-        case taskModels.Status.StatusError:
-          return 6;
-        default:
-          return 7;
-      }
-    };
+  if (taskList.length <= 1) return [...taskList];
+  const entries = taskList.map((task) => ({
+    task,
+    prio: taskStatusPriority(task.status),
+    pct: task.totalBytes > 0 ? (task.downloaded / task.totalBytes) * 100 : -1,
+    time: new Date(task.updatedAt || task.createdAt || 0).getTime(),
+  }));
 
-    const prioA = statusPriority(a);
-    const prioB = statusPriority(b);
-    if (prioA !== prioB) {
-      return prioA - prioB;
-    }
-
-    // Within downloading: sort by progress percentage descending
+  entries.sort((a, b) => {
+    if (a.prio !== b.prio) return a.prio - b.prio;
     if (
-      a.status === taskModels.Status.StatusDownloading &&
-      b.status === taskModels.Status.StatusDownloading
+      a.task.status === taskModels.Status.StatusDownloading &&
+      b.task.status === taskModels.Status.StatusDownloading
     ) {
-      const pctA = a.totalBytes > 0 ? (a.downloaded / a.totalBytes) * 100 : -1;
-      const pctB = b.totalBytes > 0 ? (b.downloaded / b.totalBytes) * 100 : -1;
-      if (pctA !== pctB) {
-        return pctB - pctA; // Descending order
-      }
-      if (a.downloaded !== b.downloaded) {
-        return b.downloaded - a.downloaded;
+      if (a.pct !== b.pct) return b.pct - a.pct;
+      if (a.task.downloaded !== b.task.downloaded) {
+        return b.task.downloaded - a.task.downloaded;
       }
     }
-
-    // Secondary sort: newest first
-    const timeA = new Date(a.updatedAt || a.createdAt || 0).getTime();
-    const timeB = new Date(b.updatedAt || b.createdAt || 0).getTime();
-    return timeB - timeA;
+    return b.time - a.time;
   });
+
+  return entries.map((e) => e.task);
 }
 
 export function ProgressView() {
@@ -181,6 +177,10 @@ export function ProgressView() {
   const contentRef = useRef<HTMLDivElement>(null);
 
   const globalKeepCompletedInfo = settings?.download?.keepCompletedInfo ?? true;
+  const globalKeepCompletedInfoRef = useRef(globalKeepCompletedInfo);
+  useEffect(() => {
+    globalKeepCompletedInfoRef.current = globalKeepCompletedInfo;
+  }, [globalKeepCompletedInfo]);
   const autoRemoveCompletedOnOpen = settings?.download?.autoRemoveCompletedOnOpen ?? false;
 
   // Dynamic window height observation
@@ -256,7 +256,7 @@ export function ProgressView() {
         // 这份完成信息留不留由这次任务自己说了算：HTTP 直连接口可以按次覆盖，
         // 没覆盖的项才回落到配置中心。
         const keepCompletedInfo =
-          updated.progressDisplay?.keepCompletedInfo ?? globalKeepCompletedInfo;
+          updated.progressDisplay?.keepCompletedInfo ?? globalKeepCompletedInfoRef.current;
         // Transition from active to completed
         const nextActive = updateActiveTasks((prev) => prev.filter((t) => t.id !== updated.id));
         const nextCompleted = keepCompletedInfo
@@ -284,8 +284,10 @@ export function ProgressView() {
         if (isInProgressTask(updated)) {
           clearPendingAutoClose();
         }
-        // Active status update: remove from completedTasks if present, update activeTasks
-        updateCompletedTasks((prev) => prev.filter((t) => t.id !== updated.id));
+        // Active status update: remove from completedTasks only if present, avoiding spurious re-renders
+        updateCompletedTasks((prev) =>
+          prev.some((t) => t.id === updated.id) ? prev.filter((t) => t.id !== updated.id) : prev,
+        );
         updateActiveTasks((prev) => {
           const idx = prev.findIndex((t) => t.id === updated.id);
           let next: taskModels.Task[];
@@ -306,12 +308,15 @@ export function ProgressView() {
       void (async () => {
         try {
           const list = await ListTasks();
+          if (ignore) return;
           const target = (list || []).find((t) => t?.id === id);
           if (!target) return;
 
           if (target.status === taskModels.Status.StatusCompleted) {
             // Manual view of completed task: append to completedTasks AND remove from activeTasks
-            updateActiveTasks((prev) => prev.filter((t) => t.id !== id));
+            updateActiveTasks((prev) =>
+              prev.some((t) => t.id === id) ? prev.filter((t) => t.id !== id) : prev,
+            );
             updateCompletedTasks((prev) => {
               if (prev.some((t) => t.id === id)) {
                 return prev;
@@ -323,7 +328,9 @@ export function ProgressView() {
               clearPendingAutoClose();
             }
             // Active task: append to activeTasks AND remove from completedTasks
-            updateCompletedTasks((prev) => prev.filter((t) => t.id !== id));
+            updateCompletedTasks((prev) =>
+              prev.some((t) => t.id === id) ? prev.filter((t) => t.id !== id) : prev,
+            );
             updateActiveTasks((prev) => {
               if (prev.some((t) => t.id === id)) {
                 return prev;
@@ -373,13 +380,7 @@ export function ProgressView() {
       unlistenClear();
       unlistenDeleted();
     };
-  }, [
-    loadSettings,
-    globalKeepCompletedInfo,
-    updateActiveTasks,
-    updateCompletedTasks,
-    clearPendingAutoClose,
-  ]);
+  }, [loadSettings, updateActiveTasks, updateCompletedTasks, clearPendingAutoClose]);
 
   const removeCompletedAndMaybeHide = (id: string) => {
     const nextCompleted = updateCompletedTasks((prev) => prev.filter((item) => item.id !== id));
@@ -489,11 +490,13 @@ export function ProgressView() {
   };
 
   const sortedActive = useMemo(() => {
+    if (completedTasks.length === 0) {
+      return activeTasks;
+    }
     const completedIds = new Set(completedTasks.map((c) => c.id));
-    const nonCompleted = activeTasks.filter(
+    return activeTasks.filter(
       (t) => t.status !== taskModels.Status.StatusCompleted && !completedIds.has(t.id),
     );
-    return sortActiveTasks(nonCompleted);
   }, [activeTasks, completedTasks]);
   return (
     <div

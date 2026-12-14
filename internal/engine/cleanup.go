@@ -127,27 +127,11 @@ func pathKey(p string) string {
 		p = abs
 	}
 	clean := filepath.Clean(p)
-	for testCandidate := range map[string]struct{}{"a": {}} {
-		_ = testCandidate
-	}
 	// On Windows, paths are case-insensitive.
 	if SamePath("A", "a") {
-		clean = filepath.Clean(filepath.VolumeName(clean) + filepath.ToSlash(clean))
-		return filepath.Clean(stringsToLowerWindows(clean))
+		return strings.ToLower(clean)
 	}
 	return clean
-}
-
-func stringsToLowerWindows(s string) string {
-	var b []rune
-	for _, r := range s {
-		if r >= 'A' && r <= 'Z' {
-			b = append(b, r+('a'-'A'))
-		} else {
-			b = append(b, r)
-		}
-	}
-	return string(b)
 }
 
 // ScanCleanup scans tasks according to options and produces deduplicated summary metrics.
@@ -169,7 +153,7 @@ func (m *Manager) ScanCleanup(ctx context.Context, opts CleanupScanOptions) (*Cl
 
 	now := time.Now()
 
-	// 1. Missing files scan (non-active tasks whose destination file does not exist)
+	// 1. Missing files scan (non-active tasks whose destination & staging/partial files do not exist)
 	if opts.CheckMissingFiles {
 		for _, t := range tasks {
 			if isTaskActive(t) {
@@ -177,7 +161,14 @@ func (m *Manager) ScanCleanup(ctx context.Context, opts CleanupScanOptions) (*Cl
 			}
 			filePath := filepath.Join(t.Directory, t.Filename)
 			partPath := m.GetPartPath(t)
-			if !FileExists(filePath) && !FileExists(partPath) {
+			hasPartial := FileExists(partPath)
+			if !hasPartial && (t.IsHLS() || t.IsPairedMedia()) {
+				hasPartial = FileExists(m.segmentDir(t))
+			}
+			if !hasPartial && t.IsBundle() {
+				hasPartial = FileExists(m.bundleStagingDir(t))
+			}
+			if !FileExists(filePath) && !hasPartial {
 				result.MissingTasks = append(result.MissingTasks, t)
 			}
 		}
@@ -457,6 +448,13 @@ func (m *Manager) ExecuteCleanup(ctx context.Context, opts CleanupExecuteOptions
 		Errors: make([]string, 0),
 	}
 	deletedTaskIDs := make(map[string]bool)
+	var batchDeleteIDs []string
+	queueDelete := func(id string) {
+		if !deletedTaskIDs[id] {
+			deletedTaskIDs[id] = true
+			batchDeleteIDs = append(batchDeleteIDs, id)
+		}
+	}
 	deletedFileKeys := make(map[string]bool)
 
 	// A. Delete Duplicates
@@ -486,12 +484,7 @@ func (m *Manager) ExecuteCleanup(ctx context.Context, opts CleanupExecuteOptions
 					deletedFileKeys[dupKey] = true
 				}
 
-				if delErr := m.Delete(ctx, dupTask.ID); delErr == nil {
-					deletedTaskIDs[dupTask.ID] = true
-					result.DeletedTaskCount++
-				} else {
-					result.Errors = append(result.Errors, fmt.Sprintf("failed to delete task %s: %v", dupTask.ID, delErr))
-				}
+				queueDelete(dupTask.ID)
 			}
 		}
 	}
@@ -502,12 +495,7 @@ func (m *Manager) ExecuteCleanup(ctx context.Context, opts CleanupExecuteOptions
 			if isTaskActive(missingTask) || deletedTaskIDs[missingTask.ID] {
 				continue
 			}
-			if delErr := m.Delete(ctx, missingTask.ID); delErr == nil {
-				deletedTaskIDs[missingTask.ID] = true
-				result.DeletedTaskCount++
-			} else {
-				result.Errors = append(result.Errors, fmt.Sprintf("failed to delete task %s: %v", missingTask.ID, delErr))
-			}
+			queueDelete(missingTask.ID)
 		}
 	}
 
@@ -530,12 +518,15 @@ func (m *Manager) ExecuteCleanup(ctx context.Context, opts CleanupExecuteOptions
 				deletedFileKeys[oldKey] = true
 			}
 
-			if delErr := m.Delete(ctx, oldTask.ID); delErr == nil {
-				deletedTaskIDs[oldTask.ID] = true
-				result.DeletedTaskCount++
-			} else {
-				result.Errors = append(result.Errors, fmt.Sprintf("failed to delete task %s: %v", oldTask.ID, delErr))
-			}
+			queueDelete(oldTask.ID)
+		}
+	}
+
+	if len(batchDeleteIDs) > 0 {
+		if delErr := m.DeleteMany(ctx, batchDeleteIDs); delErr != nil {
+			result.Errors = append(result.Errors, fmt.Sprintf("failed to delete %d tasks: %v", len(batchDeleteIDs), delErr))
+		} else {
+			result.DeletedTaskCount += len(batchDeleteIDs)
 		}
 	}
 

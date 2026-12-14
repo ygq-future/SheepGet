@@ -6,7 +6,6 @@ import (
 	"github.com/wailsapp/wails/v3/pkg/application"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sheep-get/internal/browser"
@@ -66,7 +65,7 @@ type App struct {
 	settingsApply       *settingsapply.Applier
 	windowQueue         *window.QueueController
 	windows             *windowing.Registry
-	progressAlwaysOnTop bool
+	progressAlwaysOnTop atomic.Bool
 	clipboardWatcher    clipboardWatcher
 	clipboardReader     clipboard.Reader
 	loopbackServer      *server.Server
@@ -96,13 +95,14 @@ func (a *App) log() *logging.Logger {
 func (a *App) applyLogging(enabled bool) {
 	current := a.logger.Load()
 	if !enabled {
-		if current != nil && current.Path() != "" {
-			_ = current.Close()
-		}
+		// 先切走日志出口再关闭旧文件，避免在途写日志踩进已关闭或重新打开的文件描述符。
 		a.logger.Store(logging.Discard())
 		a.logError = nil
 		if a.manager != nil {
 			a.manager.SetLogger(logging.Discard().Logger)
+		}
+		if current != nil && current.Path() != "" {
+			_ = current.Close()
 		}
 		return
 	}
@@ -260,14 +260,15 @@ func (a *App) startup(ctx context.Context) {
 			}
 		}
 	}
-	a.migrateHistoricalTasksCategory(ctx)
-	if a.store != nil {
-		if tasks, err := a.store.List(ctx); err == nil {
-			for _, t := range tasks {
-				if t != nil && t.Status == task.StatusCompleted {
-					a.completedNotified.Store(t.ID, struct{}{})
-				}
-			}
+	tasks := a.migrateHistoricalTasksCategory(ctx)
+	if tasks == nil && a.store != nil {
+		if listed, err := a.store.List(ctx); err == nil {
+			tasks = listed
+		}
+	}
+	for _, t := range tasks {
+		if t != nil && t.Status == task.StatusCompleted {
+			a.completedNotified.Store(t.ID, struct{}{})
 		}
 	}
 	a.startAutomaticUpdateChecks()
@@ -279,11 +280,15 @@ func (a *App) Shutdown() {
 	if a.clipboardWatcher != nil {
 		a.clipboardWatcher.Stop()
 	}
+	// 先停环回服务再关下载引擎，避免在途 HTTP 请求访问已关闭的 Manager。
+	if a.loopbackServer != nil {
+		_ = a.loopbackServer.Close()
+	}
+	if a.windowQueue != nil {
+		a.windowQueue.Close()
+	}
 	if a.manager != nil {
 		a.manager.Close()
-	}
-	if a.loopbackServer != nil {
-		_ = a.loopbackServer.Stop()
 	}
 	if exitFile := os.Getenv("SHEEP_GET_DEV_EXIT_FILE"); exitFile != "" {
 		_ = os.WriteFile(exitFile, []byte("exit"), 0600)
@@ -291,7 +296,10 @@ func (a *App) Shutdown() {
 	if a.windows != nil {
 		a.windows.Shutdown()
 	}
-	_ = a.log().Close()
+	current := a.logger.Swap(logging.Discard())
+	if current != nil && current.Path() != "" {
+		_ = current.Close()
+	}
 }
 
 // OnTaskUpdated emits wails event to the frontend whenever a task changes
@@ -519,13 +527,19 @@ func (a *App) SealBundleTask(id string) error {
 }
 
 func (a *App) DeleteTask(id string, deleteDiskFile bool) error {
-	if deleteDiskFile {
-		t, err := a.store.Get(a.ctx, id)
-		if err == nil && t != nil && a.manager != nil {
-			a.manager.RemoveTaskFiles(t)
+	var target *task.Task
+	if deleteDiskFile && a.store != nil {
+		if t, err := a.store.Get(a.ctx, id); err == nil {
+			target = t
 		}
 	}
-	return a.manager.Delete(a.ctx, id)
+	// 先停止传输并删库，等活跃协程释放 Windows 文件句柄后再清理磁盘文件，避免删除静默失败。
+	err := a.manager.Delete(a.ctx, id)
+	if deleteDiskFile && target != nil && a.manager != nil {
+		a.manager.WaitTaskIdle(id, 2*time.Second)
+		a.manager.RemoveTaskFiles(target)
+	}
+	return err
 }
 
 // ListTasks lists all tasks.
@@ -546,13 +560,13 @@ func (a *App) ListTasks() ([]*task.Task, error) {
 
 // migrateHistoricalTasksCategory 检查历史任务并补齐或纠偏分类（仅在启动时进行一次性迁移固化）。
 // 变更先攒在一起再写一次盘：逐条 Save 会为每条记录重写整个库，历史任务越多启动越慢。
-func (a *App) migrateHistoricalTasksCategory(ctx context.Context) {
+func (a *App) migrateHistoricalTasksCategory(ctx context.Context) []*task.Task {
 	if a.store == nil || a.settings == nil {
-		return
+		return nil
 	}
 	tasks, err := a.store.List(ctx)
 	if err != nil || len(tasks) == 0 {
-		return
+		return tasks
 	}
 	var changed []*task.Task
 	downloadCfg := a.settings.Get().Download
@@ -575,11 +589,12 @@ func (a *App) migrateHistoricalTasksCategory(ctx context.Context) {
 		}
 	}
 	if len(changed) == 0 {
-		return
+		return tasks
 	}
 	if err := a.store.SaveMany(ctx, changed); err != nil {
 		a.log().Warn("failed to persist migrated task categories", "tasks", len(changed), "err", err)
 	}
+	return tasks
 }
 
 // ScanCleanup scans cleanable tasks and files according to options.
@@ -618,30 +633,12 @@ func (a *App) OpenFile(filePath string) error {
 		return fmt.Errorf("无法访问文件: %w", err)
 	}
 
-	var cmd *exec.Cmd
-	switch runtime.GOOS {
-	case "windows":
-		cmd = exec.Command("cmd", "/c", "start", "", filePath)
-	case "darwin":
-		cmd = exec.Command("open", filePath)
-	default:
-		cmd = exec.Command("xdg-open", filePath)
-	}
-	return cmd.Start()
+	return sys.OpenFile(filePath)
 }
 
 // OpenFolder reveals the downloaded file in the system file manager
 func (a *App) OpenFolder(folderPath string) error {
-	var cmd *exec.Cmd
-	switch runtime.GOOS {
-	case "windows":
-		cmd = exec.Command("explorer", folderPath)
-	case "darwin":
-		cmd = exec.Command("open", folderPath)
-	default:
-		cmd = exec.Command("xdg-open", folderPath)
-	}
-	return cmd.Start()
+	return sys.OpenFolder(folderPath)
 }
 
 // manualURLProbeTimeout 是界面等一次手动改链接探测的上限。它在等的时候转的是加载动画，
@@ -727,18 +724,20 @@ func (a *App) CheckURLFilesExist(urlStr, dir, filename string) FileConflictResul
 
 	// 1. Only report exists=true if the physical file actually exists on disk
 	exists := engine.FileExists(filepath.Join(dir, filename))
+	var tasks []*task.Task
 	if !exists && a.manager != nil && urlStr != "" {
-		if tasks, err := a.manager.List(a.ctx); err == nil {
-			for _, t := range tasks {
-				if t.URL == urlStr && t.Filename != "" {
-					// 如果两边都是指定不同分辨率的 HLS 视频，且文件名不同，不应视为同文件冲突
-					if engine.FileExists(filepath.Join(dir, t.Filename)) {
-						if t.IsHLS() && t.Filename != filename {
-							continue
-						}
-						exists = true
-						break
+		if listed, err := a.manager.List(a.ctx); err == nil {
+			tasks = listed
+		}
+		for _, t := range tasks {
+			if t.URL == urlStr && t.Filename != "" {
+				// 如果两边都是指定不同分辨率的 HLS 视频，且文件名不同，不应视为同文件冲突
+				if engine.FileExists(filepath.Join(dir, t.Filename)) {
+					if t.IsHLS() && t.Filename != filename {
+						continue
 					}
+					exists = true
+					break
 				}
 			}
 		}
@@ -756,18 +755,16 @@ func (a *App) CheckURLFilesExist(urlStr, dir, filename string) FileConflictResul
 	}
 
 	// 3. If file does not exist in target dir, check if identical completed file exists in another directory
-	if !exists && a.manager != nil && urlStr != "" {
-		if tasks, err := a.manager.List(a.ctx); err == nil {
-			for _, t := range tasks {
-				if t.URL == urlStr && t.Directory != "" && !engine.SamePath(t.Directory, dir) {
-					targetPath := filepath.Join(t.Directory, t.Filename)
-					if fi, err := os.Stat(targetPath); err == nil && !fi.IsDir() {
-						if t.Status == task.StatusCompleted && t.TotalBytes > 0 && fi.Size() == t.TotalBytes {
-							res.CanReuseExistingFile = true
-							res.ExistingPath = targetPath
-							res.ExistingTaskID = t.ID
-							break
-						}
+	if !exists && len(tasks) > 0 {
+		for _, t := range tasks {
+			if t.URL == urlStr && t.Directory != "" && !engine.SamePath(t.Directory, dir) {
+				targetPath := filepath.Join(t.Directory, t.Filename)
+				if fi, err := os.Stat(targetPath); err == nil && !fi.IsDir() {
+					if t.Status == task.StatusCompleted && t.TotalBytes > 0 && fi.Size() == t.TotalBytes {
+						res.CanReuseExistingFile = true
+						res.ExistingPath = targetPath
+						res.ExistingTaskID = t.ID
+						break
 					}
 				}
 			}
@@ -976,17 +973,7 @@ func (a *App) OpenExtensionFolder() error {
 		return err
 	}
 
-	var cmd *exec.Cmd
-	switch runtime.GOOS {
-	case "windows":
-		cmd = exec.Command("explorer", "/select,", dir)
-	case "darwin":
-		cmd = exec.Command("open", "-R", dir)
-	default:
-		cmd = exec.Command("xdg-open", dir)
-	}
-
-	return cmd.Start()
+	return sys.RevealPath(dir)
 }
 
 // OpenSkillDirectory reveals the skills parent directory in the system file manager.
@@ -1004,17 +991,7 @@ func (a *App) OpenSkillDirectory() error {
 		return fmt.Errorf("failed to ensure skill directory: %w", err)
 	}
 
-	var cmd *exec.Cmd
-	switch runtime.GOOS {
-	case "windows":
-		cmd = exec.Command("explorer", dir)
-	case "darwin":
-		cmd = exec.Command("open", dir)
-	default:
-		cmd = exec.Command("xdg-open", dir)
-	}
-
-	return cmd.Start()
+	return sys.OpenFolder(dir)
 }
 
 // PrepareExtensionPage 唤起浏览器并把扩展管理页地址写入剪贴板，返回该地址。
@@ -1034,11 +1011,18 @@ func (a *App) PrepareExtensionPage(browserName string) (string, error) {
 		return "", fmt.Errorf("写入剪贴板失败")
 	}
 
-	if err := exec.Command(plan.Exe, plan.Args...).Start(); err != nil {
+	if err := sys.StartDetached(plan.Exe, plan.Args...); err != nil {
 		return "", fmt.Errorf("唤起浏览器失败: %w", err)
 	}
 
 	return plan.Address, nil
+}
+
+func (a *App) baseContext() context.Context {
+	if a.ctx != nil {
+		return a.ctx
+	}
+	return context.Background()
 }
 
 // CheckAppUpdate checks for desktop application updates.
@@ -1046,7 +1030,7 @@ func (a *App) CheckAppUpdate() (*update.AppUpdateResult, error) {
 	if a.updater == nil {
 		return nil, fmt.Errorf("updater service not initialized")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(a.baseContext(), 30*time.Second)
 	defer cancel()
 	res, err := a.updater.CheckAppUpdate(ctx)
 	if err == nil && res != nil {
@@ -1153,7 +1137,7 @@ func (a *App) CheckExtensionUpdate() (*update.ExtensionUpdateResult, error) {
 	if a.updater == nil {
 		return nil, fmt.Errorf("updater service not initialized")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(a.baseContext(), 30*time.Second)
 	defer cancel()
 	return a.updater.CheckExtensionUpdate(ctx)
 }
@@ -1176,7 +1160,7 @@ func (a *App) DownloadAppUpdate(assetURL string) (string, error) {
 	if a.updater == nil {
 		return "", fmt.Errorf("updater service not initialized")
 	}
-	return a.updater.DownloadAppUpdate(context.Background(), assetURL, func(p update.DownloadProgress) {
+	return a.updater.DownloadAppUpdate(a.baseContext(), assetURL, func(p update.DownloadProgress) {
 		if app := a.getApp(); app != nil {
 			app.Event.Emit(protocol.EventUpdateAppProgress, p)
 		}
@@ -1205,7 +1189,7 @@ func (a *App) UpdateExtension(assetURL string) error {
 	if a.updater == nil {
 		return fmt.Errorf("updater service not initialized")
 	}
-	return a.updater.UpdateExtension(context.Background(), assetURL, func(p update.DownloadProgress) {
+	return a.updater.UpdateExtension(a.baseContext(), assetURL, func(p update.DownloadProgress) {
 		if app := a.getApp(); app != nil {
 			app.Event.Emit(protocol.EventUpdateExtensionProgress, p)
 		}

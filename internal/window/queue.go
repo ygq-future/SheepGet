@@ -119,6 +119,7 @@ type QueueController struct {
 	windowView WindowView
 	// runOps 决定窗口副作用在哪里执行；生产实现异步执行，不会阻塞调用方（见 windowops.go）。
 	runOps      windowOps
+	closeOps    func()
 	items       []*FileInfoItem
 	activeIndex int
 	// requestSeq 单调递增，保证每一项的 ID 互不相同：界面按 ID 分项保存草稿、按 ID 路由探测结果，
@@ -129,7 +130,17 @@ type QueueController struct {
 }
 
 func NewQueueController(eng intake.Engine, settings SettingsProvider, winView WindowView) *QueueController {
-	return newQueueController(eng, settings, winView, newAsyncOps())
+	ops, closeOps := newClosableAsyncOps()
+	qc := newQueueController(eng, settings, winView, ops)
+	qc.closeOps = closeOps
+	return qc
+}
+
+// Close 停止后台窗口副作用派发协程，供应用退出时释放资源。
+func (qc *QueueController) Close() {
+	if qc.closeOps != nil {
+		qc.closeOps()
+	}
 }
 
 // newQueueController 允许调用方决定窗口副作用在哪里执行。生产代码只用 NewQueueController
@@ -358,10 +369,11 @@ func (qc *QueueController) Enqueue(ctx context.Context, req DownloadRequest) (*D
 			return qc.snapshotItem(itemCopy.ID, &itemCopy)
 		})
 	} else {
-		// If already open with an item, update it immediately to the latest manual click so the user immediately sees response
+		// If already open with an item, update queue count for the active item
+		active := qc.items[qc.activeIndex]
 		actions.emit(protocol.EventFileInfoQueueUpdated, map[string]int{
-			"index": qc.items[0].QueueIndex,
-			"total": qc.items[0].QueueTotal,
+			"index": active.QueueIndex,
+			"total": active.QueueTotal,
 		})
 	}
 
@@ -865,6 +877,11 @@ func (qc *QueueController) CancelCurrent(ctx context.Context) error {
 	if active.probeCancel != nil {
 		active.probeCancel()
 		active.probeCancel = nil
+	}
+	// 关闭 probeDone 唤醒任何正在等待探测完成的 Submit / SelectHLSVariant 调用，避免永久挂起。
+	if active.probeDone != nil {
+		close(active.probeDone)
+		active.probeDone = nil
 	}
 	preDownloadTaskID = active.PreDownloadTaskID
 

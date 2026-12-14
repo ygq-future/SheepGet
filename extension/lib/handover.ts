@@ -147,11 +147,14 @@ export async function sendAria2Handover(
     params,
   };
 
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
   try {
     const res = await fetchFn(rpcUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
+      signal: controller.signal,
     });
     if (!res.ok) {
       return {
@@ -178,6 +181,8 @@ export async function sendAria2Handover(
       failure: 'not_delivered',
       reason: `Cannot reach Aria2: ${String(err)}`,
     };
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -205,11 +210,14 @@ export async function sendWebhookHandover(
     headers.Authorization = t.toLowerCase().startsWith('bearer ') ? t : `Bearer ${t}`;
   }
 
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
   try {
     const res = await fetchFn(url, {
       method: config.method || 'POST',
       headers,
       body: JSON.stringify(req),
+      signal: controller.signal,
     });
     if (!res.ok) {
       return {
@@ -235,6 +243,8 @@ export async function sendWebhookHandover(
       failure: 'not_delivered',
       reason: `Webhook request failed: ${String(err)}`,
     };
+  } finally {
+    clearTimeout(timer);
   }
 }
 

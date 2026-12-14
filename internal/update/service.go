@@ -3,10 +3,11 @@ package update
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
-	"strings"
 	"sync"
 
 	"sheep-get/internal/browser"
@@ -16,14 +17,10 @@ import (
 
 // Service provides a high-level facade for application and extension updating.
 type Service struct {
-	mu           sync.RWMutex
-	checker      *Checker
-	downloader   *Downloader
-	storage      *storage.Storage
-	proxyMode    string
-	customAddrs  []string
-	lastCheckApp *AppUpdateResult
-	lastCheckExt *ExtensionUpdateResult
+	mu         sync.RWMutex
+	checker    *Checker
+	downloader *Downloader
+	storage    *storage.Storage
 }
 
 // NewService creates a new update Service.
@@ -40,33 +37,25 @@ func NewService(st *storage.Storage, checker *Checker) *Service {
 
 // SetProxy updates the proxy settings used for update checks and downloads.
 func (s *Service) SetProxy(mode string, customAddrs ...string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	s.proxyMode = mode
-	s.customAddrs = append([]string(nil), customAddrs...)
-
 	if err := s.checker.ConfigureProxy(mode, customAddrs...); err != nil {
 		return err
 	}
-
 	s.downloader.SetProxyChain(s.checker.ProxyChain()...)
 	return nil
 }
 
 // CheckAppUpdate checks for desktop application updates.
 func (s *Service) CheckAppUpdate(ctx context.Context) (*AppUpdateResult, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
+	s.mu.RLock()
 	isPortable := s.storage != nil && s.storage.Mode == storage.ModePortable
+	s.mu.RUnlock()
+
 	res, err := s.checker.CheckAppUpdate(ctx, version.Version, runtime.GOOS, runtime.GOARCH, isPortable)
 	if err != nil {
 		return nil, err
 	}
-	s.lastCheckApp = res
-	if s.checker.ActiveNode() != "" {
-		s.downloader.SetActiveNode(s.checker.ActiveNode())
+	if node := s.checker.ActiveNode(); node != "" {
+		s.downloader.SetActiveNode(node)
 	}
 	return res, nil
 }
@@ -82,9 +71,6 @@ func (s *Service) GetInstalledExtensionVersion() (string, error) {
 
 // CheckExtensionUpdate checks for updates to the browser extension.
 func (s *Service) CheckExtensionUpdate(ctx context.Context) (*ExtensionUpdateResult, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	extVer, err := s.GetInstalledExtensionVersion()
 	if err != nil {
 		// Fallback to app version if extension manifest cannot be read
@@ -95,33 +81,28 @@ func (s *Service) CheckExtensionUpdate(ctx context.Context) (*ExtensionUpdateRes
 	if err != nil {
 		return nil, err
 	}
-	s.lastCheckExt = res
-	if s.checker.ActiveNode() != "" {
-		s.downloader.SetActiveNode(s.checker.ActiveNode())
+	if node := s.checker.ActiveNode(); node != "" {
+		s.downloader.SetActiveNode(node)
 	}
 	return res, nil
 }
 
 // DownloadAppUpdate downloads the app update asset to a temporary file.
 func (s *Service) DownloadAppUpdate(ctx context.Context, assetURL string, onProgress ProgressFunc) (string, error) {
-	s.mu.RLock()
-	dl := s.downloader
-	s.mu.RUnlock()
-
 	tempDir := os.TempDir()
 	if s.storage != nil && s.storage.TempDir() != "" {
 		tempDir = s.storage.TempDir()
 	}
 
-	// Extract filename from URL
-	parts := strings.Split(assetURL, "/")
 	fileName := "sheepget_update_package"
-	if len(parts) > 0 {
-		fileName = parts[len(parts)-1]
+	if parsed, err := url.Parse(assetURL); err == nil {
+		if base := path.Base(parsed.Path); base != "" && base != "." && base != "/" {
+			fileName = base
+		}
 	}
 	targetPath := filepath.Join(tempDir, "updates", fileName)
 
-	if err := dl.Download(ctx, assetURL, targetPath, onProgress); err != nil {
+	if err := s.downloader.Download(ctx, assetURL, targetPath, onProgress); err != nil {
 		return "", err
 	}
 	return targetPath, nil

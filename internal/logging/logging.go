@@ -165,8 +165,9 @@ type rotatingWriter struct {
 	maxSize  int64
 	maxFiles int
 
-	file *os.File
-	size int64
+	file   *os.File
+	size   int64
+	closed bool
 }
 
 func newRotatingWriter(path string, maxSize int64, maxFiles int) (*rotatingWriter, error) {
@@ -194,9 +195,15 @@ func (w *rotatingWriter) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
+	if w.closed || w.file == nil {
+		return 0, os.ErrClosed
+	}
 	// 轮转失败不阻断这一条日志：继续追加，下次写再试。
 	if w.size+int64(len(p)) > w.maxSize {
 		_ = w.rotateLocked()
+	}
+	if w.file == nil {
+		return 0, os.ErrClosed
 	}
 	n, err := w.file.Write(p)
 	w.size += int64(n)
@@ -206,6 +213,7 @@ func (w *rotatingWriter) Write(p []byte) (int, error) {
 func (w *rotatingWriter) Close() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.closed = true
 	if w.file == nil {
 		return nil
 	}

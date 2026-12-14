@@ -1,5 +1,7 @@
 package window
 
+import "sync"
+
 // 队列的窗口副作用统一走这里，原因只有一个：窗口调用可能长时间不返回。
 //
 // Wails 的 Show / Focus / Hide / Emit 都会把调用同步派发回主线程并等它执行完
@@ -19,18 +21,42 @@ type windowOps func(task func())
 // 副作用更可接受。
 const windowOpsBuffer = 32
 
-// newAsyncOps 把窗口副作用交给一条独立的串行队列。
+func newAsyncOps() windowOps {
+	ops, _ := newClosableAsyncOps()
+	return ops
+}
+
+// newClosableAsyncOps 把窗口副作用交给一条独立的串行队列，并返回退出时释放该协程的关闭函数。
 //
 // 串行是有意的，不能改成「一次一个 goroutine」：界面上的当前项必须与队列里的 activeIndex
 // 对应，先显示、后投递的次序错了，用户可能在错的那一项上点确认。
-func newAsyncOps() windowOps {
+func newClosableAsyncOps() (windowOps, func()) {
 	tasks := make(chan func(), windowOpsBuffer)
+	var mu sync.Mutex
+	closed := false
 	go func() {
 		for task := range tasks {
 			task()
 		}
 	}()
-	return func(task func()) { tasks <- task }
+	submit := func(task func()) {
+		mu.Lock()
+		if closed {
+			mu.Unlock()
+			return
+		}
+		mu.Unlock()
+		tasks <- task
+	}
+	closeFn := func() {
+		mu.Lock()
+		if !closed {
+			closed = true
+			close(tasks)
+		}
+		mu.Unlock()
+	}
+	return submit, closeFn
 }
 
 // windowActions 收集一次队列操作产生的窗口副作用，并把它们作为一个整体提交执行。

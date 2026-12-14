@@ -200,3 +200,28 @@ func (s *FileTaskStore) Delete(_ context.Context, id string) error {
 
 	return s.persist(revision, list)
 }
+
+// DeleteMany 一次性删除多条任务并只做一次落盘：批量清理不再每条重写整个任务库。
+func (s *FileTaskStore) DeleteMany(_ context.Context, ids []string) error {
+	if len(ids) == 0 {
+		return nil
+	}
+
+	s.mu.Lock()
+	removed := false
+	for _, id := range ids {
+		if _, exists := s.tasks[id]; exists {
+			delete(s.tasks, id)
+			removed = true
+		}
+	}
+	if !removed {
+		s.mu.Unlock()
+		return nil
+	}
+	s.revision++
+	revision, list := s.snapshotLocked()
+	s.mu.Unlock()
+
+	return s.persist(revision, list)
+}

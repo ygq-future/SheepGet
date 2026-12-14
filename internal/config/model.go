@@ -250,6 +250,28 @@ type Settings struct {
 	Clipboard  ClipboardConfig  `json:"clipboard"`
 }
 
+func cloneCategories(cats []CategoryConfig) []CategoryConfig {
+	if cats == nil {
+		return nil
+	}
+	out := make([]CategoryConfig, len(cats))
+	for i, c := range cats {
+		c.Extensions = slices.Clone(c.Extensions)
+		out[i] = c
+	}
+	return out
+}
+
+// Clone 深拷贝设置及其全部切片，确保调用方改写分类、代理或排除站点不会污染缓存快照或产生数据竞争。
+func (s Settings) Clone() Settings {
+	cp := s
+	cp.Download.BuiltinCategories = cloneCategories(s.Download.BuiltinCategories)
+	cp.Download.CustomCategories = cloneCategories(s.Download.CustomCategories)
+	cp.Proxy.CustomAddrs = slices.Clone(s.Proxy.CustomAddrs)
+	cp.Takeover.ExcludedSites = slices.Clone(s.Takeover.ExcludedSites)
+	return cp
+}
+
 // DefaultBuiltinCategories returns the 6 preset built-in categories with their relative subdirectories and extensions.
 // 遵循零侵扰原则：默认接管分组中剔除所有浏览器原生可直接打开预览的常见格式（如 mp4, webm, mp3, png, jpg, gif, webp, svg, ico, bmp, txt）。
 // 浏览器内嵌媒体播放由专用悬浮条/嗅探器覆盖，日常浏览看图与视频预览绝不受下载弹窗打断。
@@ -946,7 +968,7 @@ func (d DownloadConfig) AssignExtensionToCategory(ext, targetCategoryID string) 
 		if targetIsCustom {
 			for i := range newCustom {
 				if newCustom[i].ID == targetCategoryID {
-					newCustom[i].Extensions = append(newCustom[i].Extensions, cleanExt)
+					newCustom[i].Extensions = append(slices.Clone(newCustom[i].Extensions), cleanExt)
 					changed = true
 					break
 				}
@@ -954,7 +976,7 @@ func (d DownloadConfig) AssignExtensionToCategory(ext, targetCategoryID string) 
 		} else {
 			for i := range newBuiltin {
 				if newBuiltin[i].ID == targetCategoryID {
-					newBuiltin[i].Extensions = append(newBuiltin[i].Extensions, cleanExt)
+					newBuiltin[i].Extensions = append(slices.Clone(newBuiltin[i].Extensions), cleanExt)
 					changed = true
 					break
 				}
@@ -974,16 +996,16 @@ func (d DownloadConfig) SetCategoryDirectory(targetCategoryID, dir string) (Down
 		return d, false
 	}
 	normalized := NormalizeCategorySubdirectory(dir, d.DefaultDirectory)
-	changed := false
 
 	// 1. Try custom categories
 	for i := range d.CustomCategories {
 		if d.CustomCategories[i].ID == targetCategoryID {
 			if d.CustomCategories[i].Directory != normalized {
+				d.CustomCategories = cloneCategories(d.CustomCategories)
 				d.CustomCategories[i].Directory = normalized
-				changed = true
+				return d, true
 			}
-			return d, changed
+			return d, false
 		}
 	}
 
@@ -991,10 +1013,11 @@ func (d DownloadConfig) SetCategoryDirectory(targetCategoryID, dir string) (Down
 	for i := range d.BuiltinCategories {
 		if d.BuiltinCategories[i].ID == targetCategoryID {
 			if d.BuiltinCategories[i].Directory != normalized {
+				d.BuiltinCategories = cloneCategories(d.BuiltinCategories)
 				d.BuiltinCategories[i].Directory = normalized
-				changed = true
+				return d, true
 			}
-			return d, changed
+			return d, false
 		}
 	}
 
@@ -1016,7 +1039,8 @@ func (d DownloadConfig) ResetBuiltinCategoryExtensions(targetCategoryID string) 
 		if slices.Equal(NormalizeExtensions(d.BuiltinCategories[i].Extensions), preset) {
 			return d, false
 		}
-		d.BuiltinCategories[i].Extensions = preset
+		d.BuiltinCategories = cloneCategories(d.BuiltinCategories)
+		d.BuiltinCategories[i].Extensions = slices.Clone(preset)
 		return d, true
 	}
 	return d, false

@@ -1451,15 +1451,20 @@ func TestQueueController_SkipFileInfoConfirm_FallbackOnError(t *testing.T) {
 	}
 
 	// 探测失败后应回退唤起窗口
+	getShowCount := func() int {
+		winView.mu.Lock()
+		defer winView.mu.Unlock()
+		return winView.showCount
+	}
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		if winView.showCount > 0 {
+		if getShowCount() > 0 {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	if winView.showCount == 0 {
+	if getShowCount() == 0 {
 		t.Fatalf("expected window to be shown after probe error fallback")
 	}
 	if qc.QueueLength() != 1 {

@@ -21,9 +21,11 @@ import (
 	"time"
 
 	"sheep-get/internal/credentials"
+	"sheep-get/internal/hls"
 	"sheep-get/internal/logging"
 	"sheep-get/internal/ratelimit"
 	"sheep-get/internal/stallwatch"
+	"sheep-get/internal/sys"
 	"sheep-get/internal/task"
 )
 
@@ -35,7 +37,6 @@ const (
 	MinSplittableChunkSize = 128 * 1024      // 128KB: 动态拆分时剩余区间的最小物理底线（对半拆分后每片至少 64KB）
 	DefaultMinSplitETA     = 3 * time.Second // 预计在此时间内可自然完成的块不进行拆分
 	SplitWarmupDuration    = 1 * time.Second // 新块开始下载后的预热观察期
-	SplitStallThreshold    = 2 * time.Second // 超过此时间无数据到达视为卡滞（Stall）
 	UserAgentChrome        = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
 
 	// DefaultStallTimeout 是分片连接「连续多久没有读到任何字节」的判定上限。
@@ -399,25 +400,11 @@ func (d *HTTPDownloader) SetTempDirectory(dir string) {
 	d.tempDirectory = strings.TrimSpace(dir)
 }
 
-// GetTempDirectory returns the configured temporary directory.
-func (d *HTTPDownloader) GetTempDirectory() string {
-	d.mu.RLock()
-	defer d.mu.RUnlock()
-	return d.tempDirectory
-}
-
 // SetUseServerFileTime sets whether downloaded files should apply server Last-Modified time.
 func (d *HTTPDownloader) SetUseServerFileTime(enabled bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.useServerFileTime = enabled
-}
-
-// GetUseServerFileTime returns whether server Last-Modified time application is enabled.
-func (d *HTTPDownloader) GetUseServerFileTime() bool {
-	d.mu.RLock()
-	defer d.mu.RUnlock()
-	return d.useServerFileTime
 }
 
 // SetDefaultConcurrency sets the fallback chunk/worker count used only when a task read back
@@ -455,8 +442,8 @@ func (d *HTTPDownloader) SetProxy(mode string, customAddrs ...string) error {
 
 	if mode == "custom" {
 		for _, addr := range cleaned {
-			if _, err := createHTTPTransport("custom", addr); err != nil {
-				return err
+			if _, err := url.Parse(addr); err != nil {
+				return fmt.Errorf("invalid proxy URL: %w", err)
 			}
 		}
 	}
@@ -465,8 +452,8 @@ func (d *HTTPDownloader) SetProxy(mode string, customAddrs ...string) error {
 		return err
 	}
 
+	var staleClients []*http.Client
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	d.proxyMode = mode
 	if len(cleaned) > 0 || mode == "custom" {
 		d.customProxyAddrs = cleaned
@@ -480,9 +467,31 @@ func (d *HTTPDownloader) SetProxy(mode string, customAddrs ...string) error {
 			Transport: transport,
 			Timeout:   0,
 		}
+		if d.client != nil && d.client != primaryClient {
+			staleClients = append(staleClients, d.client)
+		}
 		d.client = primaryClient
+		keepAddrs := make(map[string]struct{}, len(d.customProxyAddrs))
+		for _, addr := range d.customProxyAddrs {
+			keepAddrs[addr] = struct{}{}
+		}
+		for addr, c := range d.proxyClients {
+			if _, keep := keepAddrs[addr]; !keep {
+				staleClients = append(staleClients, c)
+				delete(d.proxyClients, addr)
+			}
+		}
 		if mode == "custom" && primaryAddr != "" {
+			if old, ok := d.proxyClients[primaryAddr]; ok && old != primaryClient {
+				staleClients = append(staleClients, old)
+			}
 			d.proxyClients[primaryAddr] = primaryClient
+		}
+	}
+	d.mu.Unlock()
+	for _, c := range staleClients {
+		if c != nil {
+			c.CloseIdleConnections()
 		}
 	}
 	return nil
@@ -633,7 +642,7 @@ func (d *HTTPDownloader) FallbackCandidatesForTask(t *task.Task) []FallbackCandi
 		return out
 	}
 
-	if mode == "system" && isSystemProxyActive() {
+	if mode == "system" && sys.IsSystemProxyActive() {
 		if direct := d.getOrCreateDirectClient(); direct != nil {
 			return []FallbackCandidate{{
 				Client:         direct,
@@ -656,7 +665,7 @@ func (d *HTTPDownloader) proxyCandidatesForDirectEscape(addrs []string, allowSys
 		}
 	}
 	if len(out) == 0 && allowSystemCandidate {
-		if sysAddr := strings.TrimSpace(candidateSystemProxyAddr()); sysAddr != "" {
+		if sysAddr := strings.TrimSpace(sys.CandidateSystemProxyAddr()); sysAddr != "" {
 			if c := d.getOrCreateProxyClient(sysAddr); c != nil {
 				out = append(out, FallbackCandidate{
 					Client:    c,
@@ -766,7 +775,7 @@ func createHTTPTransport(proxyMode, customAddr string) (*http.Transport, error) 
 			proxyFunc = nil
 		}
 	default: // "system"
-		proxyFunc = systemProxyFunc()
+		proxyFunc = sys.SystemProxyFunc()
 	}
 
 	return &http.Transport{
@@ -832,7 +841,8 @@ func NewHTTPDownloader(client *http.Client) *HTTPDownloader {
 // Probe inspects URL metadata without downloading the body. creds carries the request
 // context of the task (Referer/Cookie/Authorization) so expired links can be re-checked.
 func (d *HTTPDownloader) Probe(ctx context.Context, urlStr string, creds credentials.RequestCredentials) (*HTTPProbeInfo, error) {
-	info, err := d.probeWithClient(ctx, d.client, urlStr, creds)
+	primaryClient := d.GetClientForDownload()
+	info, err := d.probeWithClient(ctx, primaryClient, urlStr, creds)
 	if err == nil {
 		return info, nil
 	}
@@ -840,7 +850,7 @@ func (d *HTTPDownloader) Probe(ctx context.Context, urlStr string, creds credent
 	if !d.customClient {
 		candidates := d.FallbackCandidatesForTask(nil)
 		for _, cand := range candidates {
-			if cand.Client == nil || cand.Client == d.client {
+			if cand.Client == nil || cand.Client == primaryClient {
 				continue
 			}
 			candCtx := ctx
@@ -1035,7 +1045,7 @@ func (d *HTTPDownloader) quickProbeClient(ctx context.Context, client *http.Clie
 		return err
 	}
 	resp, err := client.Do(req)
-	if err != nil && ctx.Err() == nil && isStaleIdleConnError(err) {
+	if err != nil && ctx.Err() == nil && hls.IsStaleKeepAliveError(err) {
 		client.CloseIdleConnections()
 		if retryReq, rErr := buildReq(); rErr == nil {
 			resp, err = client.Do(retryReq)
@@ -1054,23 +1064,6 @@ func (d *HTTPDownloader) quickProbeClient(ctx context.Context, client *http.Clie
 		return nil
 	}
 	return fmt.Errorf("server returned %s", resp.Status)
-}
-
-// isStaleIdleConnError 识别复用连接池中空闲 Keep-Alive 连接时对端恰好关闭连接产生的瞬态错误。
-// 遇到此类半开连接错误时，清理空闲连接并透明重发一次新建连接，避免误判为通道故障。
-func isStaleIdleConnError(err error) bool {
-	if err == nil {
-		return false
-	}
-	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-		return true
-	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "eof") ||
-		strings.Contains(msg, "connection reset") ||
-		strings.Contains(msg, "broken pipe") ||
-		strings.Contains(msg, "server closed idle connection") ||
-		strings.Contains(msg, "forcibly closed")
 }
 
 // applyRequestHeaders copies task request context onto an outgoing request.
@@ -1291,7 +1284,7 @@ func (d *HTTPDownloader) downloadSingleStream(ctx context.Context, t *task.Task,
 		if lim := d.getLimiter(); lim != nil {
 			body = lim.Reader(ctx, body)
 		}
-		buf := make([]byte, 64*1024)
+		buf := make([]byte, 256*1024)
 		var readErr error
 		checkedHTMLDisguise := false
 		for {
@@ -1614,6 +1607,7 @@ func (coord *chunkCoordinator) tryRefreshExpiredFinalURL(ctx context.Context, fa
 	// 若另一个并发协程刚刚已经完成了刷新，直接复用新地址重试即可。
 	coord.mu.Lock()
 	latestFinal := coord.t.FinalURL
+	taskSnap := coord.t.Clone()
 	coord.mu.Unlock()
 	if latestFinal != "" && latestFinal != failedURL {
 		return true
@@ -1623,7 +1617,7 @@ func (coord *chunkCoordinator) tryRefreshExpiredFinalURL(ctx context.Context, fa
 	}
 	coord.lastURLRefresh = time.Now()
 
-	newFinal, ok := coord.downloader.RefreshFinalURL(ctx, client, coord.t)
+	newFinal, ok := coord.downloader.RefreshFinalURL(ctx, client, taskSnap)
 	if !ok || newFinal == "" || newFinal == failedURL {
 		return false
 	}
@@ -2047,11 +2041,12 @@ func (coord *chunkCoordinator) downloadChunkLoop(ctx context.Context, chunkIdx i
 			}
 
 			if currentRetries >= maxChunkRetries {
+				lastErr := fmt.Errorf("chunk %d download failed after %d retries: %w", chunkIdx, currentRetries, chunkErr)
 				coord.mu.Lock()
-				coord.lastErr = fmt.Errorf("chunk %d download failed after %d retries: %w", chunkIdx, currentRetries, chunkErr)
+				coord.lastErr = lastErr
 				coord.mu.Unlock()
 				if activeWorkers <= 1 {
-					return coord.lastErr
+					return lastErr
 				}
 				coord.mu.Lock()
 				if trk != nil {
@@ -2132,11 +2127,12 @@ func (coord *chunkCoordinator) downloadChunkLoop(ctx context.Context, chunkIdx i
 			if coord.trySwitchTransportFallback(ctx) {
 				continue
 			}
+			lastErr := fmt.Errorf("chunk %d download failed after %d retries: %w", chunkIdx, retries, chunkErr)
 			coord.mu.Lock()
-			coord.lastErr = fmt.Errorf("chunk %d download failed after %d retries: %w", chunkIdx, retries, chunkErr)
+			coord.lastErr = lastErr
 			coord.mu.Unlock()
 			if activeWorkers <= 1 {
-				return coord.lastErr
+				return lastErr
 			}
 		}
 
@@ -2213,7 +2209,7 @@ func (coord *chunkCoordinator) downloadChunkStream(ctx context.Context, chunkIdx
 	}
 
 	resp, err := client.Do(req)
-	if err != nil && ctx.Err() == nil && tCtx.Err() == nil && isStaleIdleConnError(err) {
+	if err != nil && ctx.Err() == nil && tCtx.Err() == nil && hls.IsStaleKeepAliveError(err) {
 		client.CloseIdleConnections()
 		if retryReq, rErr := buildChunkReq(); rErr == nil {
 			resp, err = client.Do(retryReq)
@@ -2242,7 +2238,7 @@ func (coord *chunkCoordinator) downloadChunkStream(ctx context.Context, chunkIdx
 		return ErrVersionMismatch
 	}
 	if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
-		if start >= end {
+		if start > end {
 			return nil
 		}
 		return fmt.Errorf("range out of bounds: %d-%d", start, end)
@@ -2297,7 +2293,7 @@ func (coord *chunkCoordinator) downloadChunkStream(ctx context.Context, chunkIdx
 	if lim := coord.downloader.getLimiter(); lim != nil {
 		body = lim.Reader(ctx, body)
 	}
-	buf := make([]byte, 64*1024)
+	buf := make([]byte, 256*1024)
 	offset := start
 	var streamEstablished bool
 	for {
@@ -2393,10 +2389,14 @@ func (coord *chunkCoordinator) downloadChunkStream(ctx context.Context, chunkIdx
 			if errors.Is(rErr, io.EOF) {
 				coord.mu.Lock()
 				chunk := &coord.t.Chunks[chunkIdx]
-				if offset > chunk.End || chunk.Downloaded >= (chunk.End-chunk.Start+1) {
+				completed := offset > chunk.End || chunk.Downloaded >= (chunk.End-chunk.Start+1)
+				if completed {
 					chunk.Completed = true
 				}
 				coord.mu.Unlock()
+				if !completed {
+					return io.ErrUnexpectedEOF
+				}
 				break
 			}
 			if ctx.Err() == nil && tCtx.Err() != nil {

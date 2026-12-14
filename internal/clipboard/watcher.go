@@ -176,40 +176,48 @@ func (w *Watcher) CheckOnce() {
 		w.mu.Unlock()
 		return
 	}
+	reader := w.reader
+	getSettings := w.getSettings
+	triggerFn := w.trigger
+	hasSeq := w.hasSequence
+	lastSeq := w.lastSequence
+	w.mu.Unlock()
 
-	st := w.getSettings()
+	st := getSettings()
 	if !st.Clipboard.Enabled {
-		w.mu.Unlock()
 		return
 	}
 
 	// If Win32 sequence checking is available and unchanged, skip text retrieval
-	if w.hasSequence {
-		seq := getClipboardSequence()
-		if seq != 0 && seq == w.lastSequence {
-			w.mu.Unlock()
+	var seq uint32
+	if hasSeq {
+		seq = getClipboardSequence()
+		if seq != 0 && seq == lastSeq {
 			return
 		}
-		w.lastSequence = seq
 	}
 
-	text, ok := w.reader.Text()
+	// reader.Text() 在 Wails 上会同步调度到 GUI 主线程，绝不能在持有 w.mu 时调用，
+	// 否则退出时主线程调用 Stop() 等待 w.mu 会形成 AB-BA 死锁。
+	text, ok := reader.Text()
 	if !ok {
-		w.mu.Unlock()
 		return
 	}
 	text = strings.TrimSpace(text)
+
+	w.mu.Lock()
+	if hasSeq && seq != 0 {
+		w.lastSequence = seq
+	}
 	if text == "" || text == w.lastText {
 		w.mu.Unlock()
 		return
 	}
-
 	// Always update lastText so we do not repeatedly process the same clipboard text
 	w.lastText = text
-	triggerFn := w.trigger
-	downloadExts := st.Download.AllExtensions()
 	w.mu.Unlock()
 
+	downloadExts := st.Download.AllExtensions()
 	if matchedURL, matched := MatchDownloadURL(text, downloadExts); matched {
 		triggerFn(matchedURL)
 	}

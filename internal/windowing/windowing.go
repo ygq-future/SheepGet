@@ -120,6 +120,7 @@ type Spec struct {
 // 「再次 Declare 覆盖声明」就会对已经建过状态的窗口失效。
 type state struct {
 	timer      Timer
+	timerGen   uint64
 	positioned bool
 	destroying bool
 }
@@ -239,7 +240,9 @@ func (r *Registry) ScheduleIdleDestroy(name string) {
 	r.mu.Lock()
 	st := r.state(name)
 	r.cancelIdleLocked(st)
-	st.timer = r.clock.AfterFunc(r.grace, func() { r.destroyIfIdle(name, st) })
+	st.timerGen++
+	gen := st.timerGen
+	st.timer = r.clock.AfterFunc(r.grace, func() { r.destroyIfIdle(name, st, gen) })
 	r.mu.Unlock()
 }
 
@@ -327,14 +330,15 @@ func (r *Registry) cancelIdleLocked(st *state) {
 	if st.timer != nil {
 		st.timer.Stop()
 		st.timer = nil
+		st.timerGen++
 	}
 }
 
 // destroyIfIdle 是宽限期到点时的收尾：期间被重新唤起、队列里还有等待确认的项，或者窗口
-// 又被显示出来了，都不销毁。
-func (r *Registry) destroyIfIdle(name string, st *state) {
+// 又被显示出来了，都不销毁。timerGen 防止刚过期的旧定时器误杀新安排的定时器或新显示的窗口。
+func (r *Registry) destroyIfIdle(name string, st *state, gen uint64) {
 	r.mu.Lock()
-	if st.timer == nil {
+	if st.timer == nil || st.timerGen != gen {
 		r.mu.Unlock()
 		return
 	}
@@ -349,6 +353,13 @@ func (r *Registry) destroyIfIdle(name string, st *state) {
 	if !ok || win.IsVisible() {
 		return
 	}
+	// 销毁前再次校验 timerGen：若并发 Show 刚取消了本次闲置销毁，不能把窗口关掉。
+	r.mu.Lock()
+	if st.timerGen != gen {
+		r.mu.Unlock()
+		return
+	}
+	r.mu.Unlock()
 	r.destroy(win, name)
 }
 
