@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import tools from './quality-tools.json' with { type: 'json' };
 import { run } from './process.mjs';
+import { extractVersion, versionProblem } from './tool-versions.mjs';
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
 process.chdir(root);
@@ -41,18 +42,64 @@ function fingerprint() {
   );
 }
 
+/**
+ * 每个工具的版本来源与比对方式。`exact` 要求完整版本一致：linter、bundler 与框架的补丁版可能
+ * 新增诊断或改变构建产物，只有逐字相同才能让本地结论代表 CI。Go 用 `compatible`：它的补丁版
+ * 只含关键修复且不新增 API，更新的补丁版严格更安全。
+ */
+const toolChecks = [
+  {
+    label: 'Node',
+    expected: tools.node,
+    match: 'exact',
+    output: () => process.versions.node,
+    pattern: /(\S+)/,
+  },
+  {
+    label: 'Bun',
+    expected: tools.bun,
+    match: 'exact',
+    output: () => run('bun', ['--version'], { quiet: true }),
+    pattern: /(\S+)/,
+  },
+  {
+    label: 'Go',
+    expected: tools.go,
+    match: 'compatible',
+    output: () => run('go', ['version'], { quiet: true }),
+    pattern: /go version go(\S+)/,
+  },
+  {
+    label: 'golangci-lint',
+    expected: tools.golangci,
+    match: 'exact',
+    output: () => run(exe('golangci-lint'), ['version'], { quiet: true }),
+    pattern: /has version (\S+)/,
+  },
+  {
+    label: 'Wails',
+    expected: tools.wails3,
+    match: 'exact',
+    output: () => run(exe('wails3'), ['tool', 'buildinfo'], { quiet: true }),
+    pattern: /Version:v?(\S+)/,
+  },
+  {
+    label: 'actionlint',
+    expected: tools.actionlint,
+    match: 'exact',
+    output: () => run(exe('actionlint'), ['-version'], { quiet: true }),
+    pattern: /^v?(\d[^\s]*)/m,
+  },
+];
+
 function toolVersions() {
-  if (process.versions.node !== tools.node) throw new Error(`Node ${tools.node} required`);
-  for (const [command, values, expected] of [
-    ['bun', ['--version'], tools.bun],
-    ['go', ['version'], 'go' + tools.go],
-    [exe('golangci-lint'), ['version'], 'version ' + tools.golangci],
-    [exe('wails3'), ['tool', 'buildinfo'], tools.wails3],
-    [exe('actionlint'), ['-version'], tools.actionlint],
-  ]) {
-    if (!run(command, values, { quiet: true }).includes(expected))
-      throw new Error(`Unexpected version: ${command}`);
+  const problems = [];
+  for (const { label, expected, match, output, pattern } of toolChecks) {
+    const actual = extractVersion(output(), pattern, label);
+    const problem = versionProblem({ label, actual, expected, match });
+    if (problem) problems.push(problem);
   }
+  if (problems.length) throw new Error(problems.join('\n  '));
 }
 
 function goFormat() {

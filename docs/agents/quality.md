@@ -16,9 +16,18 @@
 
 工具版本的唯一清单为 `scripts/quality-tools.json`；Node 24.21.0、Bun 1.4.2、Go 1.27.1。Go 模块锁定 Wails v3.0.0-beta.20；根目录和前端分别拥有 Bun 锁文件。
 
+清单里的每个 pin 自己声明比对方式（`scripts/tool-versions.mjs`），门禁按该方式判定，而不是比较版本字符串：
+
+- **Go 用 `compatible`**：主次版本必须相同且补丁版不更旧，因此 1.27.5 通过、1.27.0 与 1.28.x 阻断。依据是 Go 的补丁版只含关键修复、不新增 API、保持向后兼容；前提是已安装的 linter 能读取该补丁版的 export data，见下节；
+- **其余工具用 `exact`**：Node、Bun、golangci-lint、Wails 与 actionlint 的补丁版可能新增诊断或改变构建产物，只有逐字相同才能让本地门禁结论代表 CI。
+
+版本从各工具自己的输出格式提取，Wails 的 `-beta.20` 后缀原样保留——若拆成三段数字，`3.0.0-beta.30` 会被判成与 `3.0.0-beta.20` 相同。
+
 首次克隆执行 `node scripts/bootstrap.mjs`：冻结安装两套 JS 依赖，将固定版本 golangci-lint、Wails CLI、actionlint 安装到项目 `.tools`，并仅设置本仓库 hooks 路径。CI 使用 `--ci` 不安装本地 hooks。bootstrap 是有副作用的准备操作，不属于 check-only 门禁。
 
-本地 Go 分析使用 golangci-lint 2.13.2，负责 govet、Staticcheck、unused、errcheck、ineffassign。升级工具时必须重新验证规则与 Go 兼容性。不存在“最新工具永远不兼容”的假设。
+本地 Go 分析使用 golangci-lint 2.16.0，负责 govet、Staticcheck、unused、errcheck、ineffassign。升级工具时必须重新验证规则与 Go 兼容性。不存在“最新工具永远不兼容”的假设。
+
+linter 版本与 Go 版本不是独立的两项选择：golangci-lint 通过 `golang.org/x/tools` 读取标准库的 export data，而 Go 从 1.27.2 起把该格式从 version 4 升到 5。2.13.2 内置的读取器只认到 version 4，因此在 Go 1.27.2 及以上会以 `export data version 5 is greater than maximum supported version 4` 失败（exit 7），重新编译同一版本也无法绕过——瓶颈在读取器而非编译器。2.16.0 已支持该格式，1.27.1 与 1.27.5 均通过。升级 Go 前先确认 linter 能否读取该版本的 export data。
 
 ## 依赖升级与兼容策略
 

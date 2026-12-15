@@ -134,7 +134,9 @@ func TestHTTPDownloader_PublishDoesNotHoldChunkLock(t *testing.T) {
 	case <-sink.secondStarted:
 	case <-time.After(2 * time.Second):
 		close(sink.firstRelease)
-		<-errCh
+		if downloadErr := <-errCh; downloadErr != nil {
+			t.Logf("transfer also failed: %v", downloadErr)
+		}
 		t.Fatal("chunk workers stalled behind an in-flight publish: PublishSnapshot must run outside coord.mu")
 	}
 	close(sink.firstRelease)

@@ -58,12 +58,16 @@ func TestFileTaskStoreReadsDoNotWaitForDiskWrite(t *testing.T) {
 	case err := <-read:
 		if err != nil {
 			close(release)
-			<-saved
+			if saveErr := <-saved; saveErr != nil {
+				t.Logf("save also failed: %v", saveErr)
+			}
 			t.Fatalf("read failed while a write was in progress: %v", err)
 		}
 	case <-time.After(2 * time.Second):
 		close(release)
-		<-saved
+		if saveErr := <-saved; saveErr != nil {
+			t.Logf("save also failed: %v", saveErr)
+		}
 		t.Fatal("Get/List blocked while a disk write was in progress")
 	}
 

@@ -7,6 +7,7 @@ import { ESLint } from '../frontend/node_modules/eslint/lib/api.js';
 import * as prettier from '../frontend/node_modules/prettier/index.mjs';
 import { run } from './process.mjs';
 import { readInfo, versionFiles } from './version.mjs';
+import { extractVersion, versionProblem } from './tool-versions.mjs';
 
 const root = resolve(import.meta.dirname, '..');
 const linter = new ESLint({ cwd: join(root, 'frontend') });
@@ -142,6 +143,60 @@ test('isolated Go diagnostics and failing tests return failure', () => {
   }
 });
 
+test('tool version pins accept newer Go patches and reject every other mismatch', () => {
+  const go = (actual) =>
+    versionProblem({ label: 'Go', actual, expected: '1.27.1', match: 'compatible' });
+
+  // Go 补丁版只含关键修复且不新增 API：更新的补丁版严格更安全，必须放行
+  assert.equal(go('1.27.1'), null);
+  assert.equal(go('1.27.5'), null);
+  assert.equal(go('1.27.10'), null);
+
+  // 更旧的补丁版与另一条 minor 线仍然阻断
+  assert.match(go('1.27.0'), /older than the pinned 1\.27\.1/);
+  assert.match(go('1.28.0'), /outside the pinned 1\.27\.x line/);
+  assert.match(go('1.26.9'), /outside the pinned 1\.27\.x line/);
+
+  // 精确比对不接受任何偏差：linter 补丁版可能新增诊断，本地结论必须代表 CI
+  const exact = (actual) =>
+    versionProblem({ label: 'golangci-lint', actual, expected: '2.13.2', match: 'exact' });
+  assert.equal(exact('2.13.2'), null);
+  assert.match(exact('2.13.3'), /does not match the pinned 2\.13\.2/);
+  assert.match(exact('2.13.20'), /does not match the pinned 2\.13\.2/);
+});
+
+test('tool version extraction reads each tool own output format', () => {
+  assert.equal(
+    extractVersion('go version go1.27.5 windows/amd64', /go version go(\S+)/, 'Go'),
+    '1.27.5',
+  );
+  assert.equal(
+    extractVersion(
+      'golangci-lint has version 2.13.2 built with go1.27.1 from (unknown, modified: ?, mod sum: "h1:x=") on (unknown)',
+      /has version (\S+)/,
+      'golangci-lint',
+    ),
+    '2.13.2',
+  );
+  // beta 后缀必须原样保留：拆成三段数字会让 beta.30 与 beta.20 判成相同
+  assert.equal(
+    extractVersion(
+      '&{Development:false Version:v3.0.0-beta.20 BuildSettings:map[-buildmode:exe]}',
+      /Version:v?(\S+)/,
+      'Wails',
+    ),
+    '3.0.0-beta.20',
+  );
+  assert.equal(
+    extractVersion('v1.7.12\ninstalled by building from source', /^v?(\d[^\s]*)/m, 'actionlint'),
+    '1.7.12',
+  );
+  assert.throws(
+    () => extractVersion('no version here', /has version (\S+)/, 'Bun'),
+    /did not report a version/,
+  );
+});
+
 test('version check rejects drifted copies and --set rewrites every source', () => {
   const base = join(root, '.tools');
   mkdirSync(base, { recursive: true });
@@ -149,7 +204,11 @@ test('version check rejects drifted copies and --set rewrites every source', () 
   const cli = join(fixture, 'scripts/version.mjs');
   const read = (file) => readFileSync(join(fixture, file), 'utf8');
   try {
-    for (const file of [...versionFiles(root), 'scripts/version.mjs']) {
+    for (const file of [
+      ...versionFiles(root),
+      'scripts/version.mjs',
+      'scripts/tool-versions.mjs',
+    ]) {
       mkdirSync(dirname(join(fixture, file)), { recursive: true });
       copyFileSync(join(root, file), join(fixture, file));
     }
@@ -208,7 +267,11 @@ test('extension version check validates format and detects drift', () => {
   const fixture = mkdtempSync(join(base, 'ext-version-probe-'));
   const cli = join(fixture, 'scripts/version.mjs');
   try {
-    for (const file of [...versionFiles(root), 'scripts/version.mjs']) {
+    for (const file of [
+      ...versionFiles(root),
+      'scripts/version.mjs',
+      'scripts/tool-versions.mjs',
+    ]) {
       mkdirSync(dirname(join(fixture, file)), { recursive: true });
       copyFileSync(join(root, file), join(fixture, file));
     }
